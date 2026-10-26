@@ -45,6 +45,7 @@ com 4 casas. O arredondamento canônico é `ROUND_HALF_UP`, centralizado em
 | Custo (COGS) de item = `unit_cost` congelado no momento da venda (fallback: custo atual do produto) | `app/routers/orders.py` (criação do `OrderItem`) e `app/routers/financial.py` |
 | Custo (COGS) de engradado = custo do **produto unitário vinculado** × `pack_size`, congelado na venda (fallback: `product.cost` do pack) | `app/services/stock_service.py` → `resolved_sale_unit_cost()`; consumido em `app/routers/orders.py` (`create_pedido`, `add_order_item`, `add_pending_order_item`) e `app/routers/consignments.py` (`_consume_stock_for_items`) |
 | Custo cadastrado do pack sincronizado com o unitário: `pack.cost = unit.cost × pack_size` (ao salvar o unitário com custo novo ou o pack sem custo explícito) | `app/routers/stock.py` → `update_product` / `create_product` |
+| Ativação de engradado exige unitário ativo; ao inativar um produto unitário, todos os engradados com `pack_unit_product_id` apontando para ele são inativados no mesmo commit. A reativação do unitário **não** reativa os engradados (reativação manual) | `app/routers/stock.py` → `update_product` / `_deactivate_linked_packs` / `PACK_UNIT_INACTIVE_ERROR`; `app/core/migrations.py` → `_product_pack_active_cascade` |
 | Reparo único: packs com `cost = 0`, `stock` fantasma e itens históricos de pack com `unit_cost` 0/null recebem o custo derivado do unitário (best effort, custo atual) | `app/services/financial_migration_service.py` → `_backfill_pack_cost_integrity()` (versão `20260915_01_pack_cost_integrity`) |
 | Histórico de engradado grava `source_quantity` em engradados, `conversion_factor = pack_size`, `quantity` em unidades físicas e `unit_cost_snapshot` do produto físico | `app/routers/orders.py`, `app/routers/stock.py`, `app/services/refund_service.py` |
 
@@ -64,15 +65,22 @@ com 4 casas. O arredondamento canônico é `ROUND_HALF_UP`, centralizado em
 | Fechamento — taxa: `service_charge_amount = remaining_product × (pct/100)` (ou gorjeta custom) | `app/routers/orders.py` → `close_order` |
 | Fechamento — final: `final_total = remaining_product + remaining_service` | `app/routers/orders.py` → `close_order` |
 | Taxa total persistida: `order.service_charge_amount = partial_service_charge + remaining_service` | `app/routers/orders.py` → `close_order` |
+| **Balcão:** usa o mesmo endpoint e as mesmas fórmulas de parcial/fechamento das mesas; não há cálculo paralelo | `app/routers/orders.py` → `partial_payment` / `close_order`; `static/app.js` → `calculatePaymentTotals()` |
+| **Balcão 100% pago em parciais:** `final_total = 0` → nenhum `OrderPayment` final é criado, `payment_method` fica `nao_informado` e o fechamento não exige forma/valor recebido | `app/routers/orders.py` → `close_order` |
+| **Crédito de pagamentos diretos no balcão:** `credited_waiter_name = usuário que registrou o pagamento` (parcial ou final), independentemente do cargo; mesas mantêm a regra de gerente/garçom escolhido | `app/routers/orders.py` → `partial_payment` / `close_order` |
 
 > **Atenção no pagamento parcial:** o `amount` enviado ao backend é o **Total a pagar**
 > (abater + serviço/gorjeta), não o valor a abater isolado. O troco é calculado sobre
-> esse total. No modo "Por Itens", o abater é o subtotal dos itens selecionados (produto).
-> A taxa de serviço/gorjeta do parcial é **apenas do pagamento atual** (`partial_service_charge`)
-> e **não aumenta o restante da conta** dos demais membros da mesa — o "Restante" exibido
-> e a validação usam somente o produto (`order.total − order.partial_payment`). O "Já pago"
-> do modal de pagamento parcial também mostra só o produto abatido (`order.partial_payment`);
-> a gorjeta paga fica em `partial_service_charge` (registrada à parte, nunca no abatimento).
+> esse total. No modo "Por Itens", o abater é o subtotal dos itens selecionados (produto)
+> e a gorjeta personalizada pode ser maior ou igual a esse subtotal — ela é um valor
+> adicional de serviço, não um limite do abatimento. No modo "Por Valor", o abatimento
+> de produto deve continuar positivo (a gorjeta sozinha não abate produto). A taxa de
+> serviço/gorjeta do parcial é **apenas do pagamento atual**
+> (`partial_service_charge`) e **não aumenta o restante da conta** dos demais membros da
+> mesa — o "Restante" exibido e a validação usam somente o produto
+> (`order.total − order.partial_payment`). O "Já pago" do modal de pagamento parcial
+> também mostra só o produto abatido (`order.partial_payment`); a gorjeta paga fica em
+> `partial_service_charge` (registrada à parte, nunca no abatimento).
 
 > **Atenção:** `order.service_charge_amount` (persistido) **inclui** o serviço já pago em
 > parciais; já o `final_total` usa **apenas** o serviço do restante. Não confundir os dois.
@@ -87,7 +95,9 @@ com 4 casas. O arredondamento canônico é `ROUND_HALF_UP`, centralizado em
 | **Mesa comum — com taxa (`TOTAL`):** `total_com_taxa = subtotal + percentage_amount(subtotal, pct_configurado)`, exibido como `TAXA OPCIONAL (pct%)` | idem |
 | Gorjeta já recebida em pagamentos parciais: exibida separadamente (`GORJETA JA PAGA`), nunca recalculada nem cobrada de novo | idem |
 | **Balcão:** `pago_agora = (total − produto_pago_anteriormente) + (taxa_total − serviço_pago_anteriormente)` | idem e `app/services/printer_service.py` → `build_order_receipt()` |
-| Balcão em dinheiro: `troco = valor_recebido − pago_agora` | `app/routers/orders.py` → `close_order()` |
+| **Balcão com parciais:** lista `PAGAMENTOS PARCIAIS` com uma linha por forma e valor bruto líquido de estornos | `app/routers/orders.py` → `_receipt_partial_payments()` / `_print_order_receipt()`; `build_order_receipt()` |
+| **Balcão 100% pago:** mantém `PAGO AGORA R$ 0,00`, mas omite `Pagamento:`, `VALOR RECEBIDO` e `TROCO` | `build_order_receipt()` (`paid_now > 0`) |
+| Balcão em dinheiro: `troco = valor_recebido − pago_agora`; cartão/Pix não exibem `VALOR RECEBIDO` nem `TROCO` | `app/routers/orders.py` → `close_order()` |
 | Reimpressão por falha | usa o snapshot completo da nota original, inclusive horário, valores recebidos e troco | `app/services/notification_service.py` / `app/routers/notifications.py` |
 
 **Rótulos na nota de mesa (redesenhados):** `TOTAL PRODUTOS` → `PAGO ANTES
@@ -103,8 +113,10 @@ com 4 casas. O arredondamento canônico é `ROUND_HALF_UP`, centralizado em
   garçom no fechamento e não é persistida pela impressão.
 - **Nota modificada:** os itens, cliente e identificação podem divergir da comanda
   apenas no papel, mas o backend recalcula subtotais e as duas opções de pagamento.
-- **Balcão:** é um comprovante definitivo; mostra somente o valor efetivamente
-  computado, a forma de pagamento, o valor recebido e o troco.
+- **Balcão:** é um comprovante definitivo; mostra o valor efetivamente computado,
+  a(s) forma(s) de pagamento, o valor recebido e o troco. Com pagamentos parciais,
+  detalha cada forma em `PAGAMENTOS PARCIAIS`. Quando o valor restante é zero, não
+  imprime forma de pagamento, valor recebido nem troco.
 - **Estornada/cancelada:** recebe marca textual `NÃO COBRAR` e exibe apenas o valor
   original para referência histórica.
 
@@ -124,7 +136,7 @@ com 4 casas. O arredondamento canônico é `ROUND_HALF_UP`, centralizado em
 
 | Fórmula | Código |
 |---------|--------|
-| Conversão mesa → fiado: `remaining_product = max(0, order.total − order.partial_payment)`; `remaining_service = 0` (se não opt-in) ou gorjeta fixa ou `remaining_product × pct/100` | `app/routers/consignments.py` → `convert_order_to_consignment()` |
+| Conversão mesa/balcão → fiado: `remaining_product = max(0, order.total − order.partial_payment)`; `remaining_service = 0` (se não opt-in) ou gorjeta fixa ou `remaining_product × pct/100` | `app/routers/consignments.py` → `convert_order_to_consignment()` |
 | `product_total = order.total`; `service_total = partial_service_charge + remaining_service`; `total = product_total + service_total` | idem |
 | `amount_paid = partial_payment + partial_service_charge` | idem |
 | `balance = max(0, total − amount_paid)` | idem |
@@ -133,6 +145,7 @@ com 4 casas. O arredondamento canônico é `ROUND_HALF_UP`, centralizado em
 | Retroativo: legados com `product_total = 0` e `total > 0` têm `product_total`/`service_total` preenchidos (precedência `source_order.total` → itens → `total − service_total`) e os `ConsignmentPayment` re-divididos (produto primeiro), sem mexer em `amount_paid`/`balance`/`status`; pula cancelados e estornados (inclusive estorno ligado só por `order_id` da comanda de origem) | `app/services/financial_migration_service.py` → `_repair_legacy_consignment_product_totals()`; script `scripts/repair_legacy_consignments.py` |
 | Após o pagamento: `amount_paid += amount`; `balance = max(0, total − amount_paid)`; `status = "pago"` quando `balance = 0` | idem |
 | `_recalculate_totals`: criação direta → `total = Σ (unit_price × quantity)`; conversão → preserva `total`; sempre `balance = max(0, total − amount_paid)` | `app/routers/consignments.py` → `_recalculate_totals()` |
+| **Conversão de balcão:** `waiter_id = usuário que converteu`; snapshot `credited_waiter_name = nome do usuário que converteu`; a gorjeta reconhecida na quitação é creditada a ele. `req.waiter_id` (escolha de funcionário) continua exclusivo das mesas | `app/routers/consignments.py` → `convert_order_to_consignment()` |
 
 > **Nota de consistência:** a taxa de serviço no fiado é **opt-in** — só entra no `total`
 > se o operador marcar. O `ConvertToFiadoRequest` carrega `apply_service_charge` e
@@ -142,13 +155,30 @@ com 4 casas. O arredondamento canônico é `ROUND_HALF_UP`, centralizado em
 > O valor de produto continua separado em `product_portion`, para que faturamento e
 > lucro nunca tratem gorjeta como receita de produto.
 >
-> **Garçom creditado no fiado:** quando um gerente escolhe um funcionário no
+> **Garçom creditado no fiado (mesas):** quando um gerente escolhe um funcionário no
 > fechamento, `ConsignmentOrder.credited_waiter_id` e o snapshot
 > `credited_waiter_name` preservam essa escolha mesmo que o funcionário não possua
 > login. A venda, a taxa reconhecida na quitação e eventuais estornos usam esse mesmo
 > funcionário. Sem escolha manual, permanece o usuário que abriu a comanda. O gerente
 > que executa a conversão fica registrado em `Order.closed_by_id`, mas não recebe o
 > crédito automaticamente.
+>
+> **Garçom creditado no fiado (balcão):** o crédito é sempre do operador que converteu
+> a venda em fiado, independentemente de quem abriu a comanda ou de escolha manual.
+> A gorjeta/taxa de serviço é reconhecida apenas na quitação do consignado e creditada
+> a esse operador. A venda fiado do balcão não imprime comprovante nem fichas.
+>
+> **Consignado cancelado (P1.5):** o cancelamento em Consignados devolve o estoque e
+> estorna os pagamentos. Para métricas de venda (ranking de produto/categoria/garçom,
+> "itens vendidos", consumo do cliente e COGS), o consignado `status = "cancelado"` é
+> **excluído de todos os períodos** — mesmo tratamento de `Order.is_estorno` — e seus
+> `PaymentRefund` **não** são subtraídos de novo (evita quantidade/custo negativos).
+> Receita, caixa, taxa de cartão e gorjeta continuam por transação: o pagamento entra
+> na data do pagamento e o estorno sai na data do cancelamento. Helper central:
+> `app/services/refund_reporting_service.py` → `refund_reverses_product_metrics()` /
+> `refund_reverses_product_metrics_clause()`. A variante
+> `refund_from_cancelled_consignment()` é usada nos totais de garçom e no consumo do
+> cliente, que ainda somam a venda direta estornada e netam pelo refund.
 
 ---
 
@@ -195,8 +225,9 @@ com 4 casas. O arredondamento canônico é `ROUND_HALF_UP`, centralizado em
 | `gross_total = Σ pagamentos diretos + Σ pagamentos de consignado − Σ estornos`, todos pela data da transação | idem |
 | `net_total = gross_total − total_service_charge − total_card_fees − total_expenses` | idem |
 | Taxa de cartão: `card_fee_amount = gross_amount × card_fee_rate/100`; taxa e custo ficam congelados no pagamento | `app/services/payment_service.py` → `card_fee_snapshot()` e `OrderPayment`/`ConsignmentPayment` |
-| COGS de consignado: **integral na criação** = Σ (`unit_cost` congelado na venda × qty) dos consignados criados no período; um estorno financeiro reverte esse custo na data do estorno | `app/routers/financial.py` → `_consignment_cogs_in_period()` / `_apply_refunds_to_report()` |
+| COGS de consignado: **integral na criação** = Σ (`unit_cost` congelado na venda × qty) dos consignados **não cancelados** criados no período. Consignado cancelado é excluído de **todos** os períodos (estoque devolvido) e seu estorno **não** reverte custo de novo | `app/routers/financial.py` → `_consignment_cogs_in_period()` / `_apply_refunds_to_report()` / `compute_period_profit()`; `app/services/refund_reporting_service.py` |
 | Lucro do dashboard de gestão (`compute_period_profit`) — mesma base + COGS de consignados | `app/routers/financial.py` → `compute_period_profit()` |
+| Série mensal do dashboard de Gestão (`by_month`): cada mês local usa a mesma base de `compute_period_profit` no intervalo do mês local completo (`America/Sao_Paulo`); cobre janeiro a dezembro do ano selecionado (padrão: ano atual), com seletor de ano. Inclui meses sem movimento e meses futuros zerados. O gráfico usa `total_sales` (produto, **sem** taxa de serviço) e `gross_profit = total_sales − total_cogs` | `app/routers/dashboards.py` → `_monthly_sales_profit_series()` / `_gestao_monthly_payload()`; endpoints `GET /api/dashboards/gestao` e `GET /api/dashboards/gestao/monthly` |
 
 > **Consignado — prejuízo na venda, faturamento por pagamento, repasse na quitação:**
 > - **COGS (custo)** é reconhecido **integralmente quando o consignado é criado**
@@ -229,6 +260,21 @@ com 4 casas. O arredondamento canônico é `ROUND_HALF_UP`, centralizado em
 > caixa mantêm o modelo por transação: o pagamento entra e o estorno sai na data do
 > estorno (`gross_total`, `cash_inflows`, posição de caixa); gorjeta já repassada vira
 > `retained_service_loss` e taxa de cartão não é devolvida.
+
+> **Consignados cancelados (P1.5):** consignados com `status = "cancelado"`
+> (cancelamento em Consignados ou estorno integral da venda de origem) são
+> **excluídos de todos os períodos** nos agregadores de produto/COGS/rankings
+> (`items_ranking`, `top_products`, `by_product`, `by_category`, `by_waiter`,
+> consumo e ranking de itens do cliente). Seus `PaymentRefund`/`PaymentRefundItem`
+> **não** são subtraídos de novo — inclusive o "refund zero" (`gross_amount = 0`,
+> `payment_method = "fiado"`, sem `consignment_payment_id`) criado quando o fiado
+> não tinha pagamento parcial. Isso evita quantidade e custo negativos no período do
+> cancelamento. Regra central em `app/services/refund_reporting_service.py`:
+> `refund_reverses_product_metrics()` / `refund_reverses_product_metrics_clause()`;
+> `refund_from_cancelled_consignment()` / `refund_not_from_cancelled_consignment_clause()`
+> cobrem os totais que ainda somam a venda direta estornada (garçom e consumo do
+> cliente). Receita, `gross_total`, `cash_inflows`, taxa de cartão e gorjeta mantêm o
+> modelo por transação (pagamento entra, estorno sai na data do cancelamento).
 
 
 > **Atenção (`net_profit` vs `net_total`):** `net_profit` é sobre **vendas (produto)** e
@@ -282,8 +328,28 @@ canônicos `OrderPayment`, `ConsignmentPayment` e `PaymentRefund`, filtrados por
 
 | Fórmula | Código |
 |---------|--------|
-| `total_spent = Σ order.total` (pedidos finalizados não-fiado) + `Σ ConsignmentOrder.product_total` na criação − `Σ PaymentRefundItem.product_amount` | `app/routers/customers.py` → `customer_summary()` |
-| Rankings de produto/cliente/garçom reconhecem o consignado na criação e revertem os itens na data do estorno | `app/routers/customers.py`, `app/routers/dashboards.py`, `app/routers/financial.py` |
+| `total_spent = Σ order.total` (pedidos finalizados não-fiado) + `Σ ConsignmentOrder.product_total` dos consignados **não cancelados** na criação − `Σ PaymentRefundItem.product_amount` (exceto refunds de consignado cancelado) | `app/routers/customers.py` → `customer_summary()` |
+| Rankings de produto/cliente/garçom reconhecem o consignado na criação; consignado cancelado é **excluído de todos os períodos** e seu refund **não** subtrai de novo (ver P1.5) | `app/routers/customers.py`, `app/routers/dashboards.py`, `app/routers/financial.py`; `app/services/refund_reporting_service.py` |
+
+---
+
+## 11. Funcionários — pagamentos mensais
+
+O painel de pagamentos do funcionário é **somente leitura** e agrega as diárias
+efetivamente registradas em `DailyPayment`. Não recalcula nem altera caixa,
+despesas, posição de caixa ou o fluxo de `pay_daily()`.
+
+| Fórmula | Código |
+|---------|--------|
+| `valor_pago_no_mes = Σ DailyPayment.amount` do funcionário, agrupado pelo **mês local** (`America/Sao_Paulo`) de `payment_date`; meses sem pagamento retornam `0` | `app/routers/employees.py` → `_monthly_payment_breakdown()` / `employee_payment_dashboard()` |
+| `valor_pago_no_ano = Σ DailyPayment.amount` no intervalo `[01/01 00:00 local, 01/01 do ano seguinte 00:00 local)` | idem |
+| Competência do pagamento = `payment_date` informado no lançamento (inclusive retroativo), **não** `created_at` | idem |
+
+> **Incidências:** `app/routers/employees.py` (endpoint
+> `GET /api/funcionarios/{employee_id}/dashboard`), `static/app.js`
+> (`loadEmployeeDashboard` / `renderEmployeeMonthChart`) e
+> `tests/test_employee_monthly_payments.py`. A diária continua gerando
+> `Expense` e `CashPositionMovement` em `pay_daily()`, sem duplicação de valor.
 
 ---
 

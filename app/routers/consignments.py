@@ -839,6 +839,8 @@ async def convert_order_to_consignment(
     if not order:
         return {"error": "Comanda não encontrada ou já finalizada"}
 
+    is_counter_order = bool(order.table and order.table.is_balcao)
+
     customer_id = req.customer_id or order.customer_id
     if not customer_id:
         return {"error": "vincular_cliente", "detail": "Vincule ou crie um cliente para continuar"}
@@ -851,7 +853,7 @@ async def convert_order_to_consignment(
         return {"error": "Cliente inativo"}
 
     credited_employee = None
-    if req.waiter_id is not None:
+    if not is_counter_order and req.waiter_id is not None:
         if user.role != "gerente":
             return {"error": "Apenas gerente pode escolher o garçom a creditar"}
         credited_employee = await db.scalar(
@@ -892,8 +894,22 @@ async def convert_order_to_consignment(
     amount_paid = money(paid_product + paid_service)
     balance = money(max(ZERO, consignment_total - amount_paid))
 
-    # Without a manager override, keep the user who originally opened the order.
-    credited_waiter_id = order.waiter_id or user.id
+    # Counter sales credit the operator who converted the sale to fiado. Tables
+    # keep the opener or the manager-selected employee rule.
+    if is_counter_order:
+        credited_waiter_id = user.id
+        credited_waiter_name_snapshot = user.name
+    else:
+        credited_waiter_id = order.waiter_id or user.id
+        credited_waiter_name_snapshot = (
+            credited_employee.name if credited_employee else None
+        )
+
+    consignment_origin = (
+        "Gerado da comanda do Balcão"
+        if is_counter_order
+        else f"Gerado da comanda da mesa {order.table.label if order.table else order.table_id}"
+    )
 
     consignment = ConsignmentOrder(
         customer_id=customer.id,
@@ -909,11 +925,9 @@ async def convert_order_to_consignment(
         credited_waiter_id=(
             credited_employee.id if credited_employee else None
         ),
-        credited_waiter_name_snapshot=(
-            credited_employee.name if credited_employee else None
-        ),
+        credited_waiter_name_snapshot=credited_waiter_name_snapshot,
         closed_at=datetime.now(timezone.utc) if balance == ZERO else None,
-        notes=f"Gerado da comanda da mesa {order.table.label if order.table else order.table_id}",
+        notes=consignment_origin,
     )
     db.add(consignment)
     await db.flush()
@@ -991,11 +1005,16 @@ async def convert_order_to_consignment(
 
     # Resolve deferred credits (manager-executed partials and any pending final
     # payment) now that the order is finalized and the closer/choice is known.
+    # Counter payments are credited to the user who registered each payment.
     closer_role = user.role
     chosen_waiter_name = credited_employee.name if credited_employee else None
     opener_name = order.waiter.name if order.waiter else None
     for payment in order.payments:
-        if payment.credited_waiter_name is None:
+        if is_counter_order:
+            payment.credited_waiter_name = (
+                payment.user.name if payment.user else user.name
+            )
+        elif payment.credited_waiter_name is None:
             payment.credited_waiter_name = resolve_credited_waiter_name(
                 payment.user,
                 order_open=False,

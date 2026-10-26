@@ -146,7 +146,7 @@ O custo unitário é congelado no item da comanda (`order_items.unit_cost`) no m
 - Apenas as parcelas pagas entram como receita e nas formas de pagamento.
 - O valor total das consignações, o valor pago e o saldo devedor são exibidos separadamente no relatório.
 - Pagamentos de consignação em dinheiro entram no `cash_inflows` do caixa.
-- Itens de consignações pagas no período também entram no `items_ranking`.
+- Itens de consignações **criadas** no período entram no `items_ranking` pela data de criação (não pela data de pagamento). Consignações canceladas são excluídas de todos os períodos e seus estornos não subtraem os itens de novo (ver `docs/FORMULAS.md`, P1.5).
 
 ## Perdas de Estoque
 

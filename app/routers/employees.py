@@ -1,17 +1,20 @@
-from datetime import datetime, timezone
+from datetime import date, datetime, timezone
 from fastapi import APIRouter, Depends
 from pydantic import BaseModel
-from sqlalchemy import select, cast, Date, func
+from sqlalchemy import select, cast, Date, extract, func
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
 
 from app.core.database import get_db
 from app.core.security import hash_password
 from app.core.timezone import (
+    as_local,
     ensure_utc,
     local_day_to_utc_range,
     parse_local_date,
     parse_local_datetime,
+    start_of_day_local,
+    today_local,
 )
 from app.models.employee import Employee
 from app.models.daily_payment import DailyPayment
@@ -20,7 +23,7 @@ from app.models.cash_position_movement import CashPositionMovement
 from app.models.cash_register_session import CashRegisterSession
 from app.models.user import User
 from app.routers.auth_deps import get_current_user, require_role, can_view_employees
-from app.services.money_service import money
+from app.services.money_service import ZERO, as_float, money
 from app.validators.pydantic_mixins import EmployeeValidationMixin
 
 router = APIRouter(prefix="/api", tags=["employees"])
@@ -53,6 +56,68 @@ class DailyPaymentCreate(BaseModel):
     amount: float
     payment_date: str  # ISO format
     notes: str | None = None
+
+
+MONTH_LABELS = {
+    1: "Jan",
+    2: "Fev",
+    3: "Mar",
+    4: "Abr",
+    5: "Mai",
+    6: "Jun",
+    7: "Jul",
+    8: "Ago",
+    9: "Set",
+    10: "Out",
+    11: "Nov",
+    12: "Dez",
+}
+
+
+def _month_label(month: int) -> str:
+    return MONTH_LABELS.get(month, str(month))
+
+
+def _local_year_utc_bounds(year: int) -> tuple[datetime, datetime]:
+    """Return the UTC half-open interval for a local calendar year."""
+    start = start_of_day_local(date(year, 1, 1)).astimezone(timezone.utc)
+    end = start_of_day_local(date(year + 1, 1, 1)).astimezone(timezone.utc)
+    return start, end
+
+
+def _monthly_payment_breakdown(
+    payments: list[DailyPayment], year: int
+) -> list[dict]:
+    """Aggregate daily payments by local month, including empty months."""
+    months = {
+        month: {
+            "month": month,
+            "label": _month_label(month),
+            "total": ZERO,
+            "count": 0,
+        }
+        for month in range(1, 13)
+    }
+
+    for payment in payments:
+        local_payment_date = as_local(payment.payment_date)
+        if local_payment_date is None or local_payment_date.year != year:
+            continue
+        month = local_payment_date.month
+        months[month]["total"] = money(
+            months[month]["total"] + money(payment.amount)
+        )
+        months[month]["count"] += 1
+
+    return [
+        {
+            "month": month,
+            "label": months[month]["label"],
+            "total": as_float(months[month]["total"]),
+            "count": months[month]["count"],
+        }
+        for month in range(1, 13)
+    ]
 
 
 @router.get("/funcionarios")
@@ -123,6 +188,81 @@ async def get_employee(
                 "registered_by": dp.registered_by.name if dp.registered_by else None,
             }
             for dp in employee.daily_payments
+        ],
+    }
+
+
+@router.get("/funcionarios/{employee_id}/dashboard")
+async def employee_payment_dashboard(
+    employee_id: int,
+    year: int | None = None,
+    db: AsyncSession = Depends(get_db),
+    user: User = Depends(get_current_user),
+):
+    if not can_view_employees(user):
+        return {"error": "Acesso restrito ao gerente"}
+
+    employee = await db.scalar(select(Employee).where(Employee.id == employee_id))
+    if not employee:
+        return {"error": "Funcionário não encontrado"}
+
+    if year is not None and not 1900 <= year <= 2100:
+        return {"error": "Ano inválido"}
+
+    current_year = today_local().year
+    selected_year = year or current_year
+    start_utc, end_utc = _local_year_utc_bounds(selected_year)
+
+    payments_result = await db.execute(
+        select(DailyPayment)
+        .where(
+            DailyPayment.employee_id == employee_id,
+            DailyPayment.payment_date >= start_utc,
+            DailyPayment.payment_date < end_utc,
+        )
+        .options(selectinload(DailyPayment.registered_by))
+        .order_by(DailyPayment.payment_date.desc())
+    )
+    payments = list(payments_result.scalars().all())
+
+    local_year = extract(
+        "year",
+        func.timezone("America/Sao_Paulo", DailyPayment.payment_date),
+    )
+    years_result = await db.execute(
+        select(local_year)
+        .where(DailyPayment.employee_id == employee_id)
+        .group_by(local_year)
+        .order_by(local_year.desc())
+    )
+    available_years = {
+        int(value) for value in years_result.scalars().all() if value is not None
+    }
+    available_years.add(selected_year)
+    available_years.add(current_year)
+
+    by_month = _monthly_payment_breakdown(payments, selected_year)
+    yearly_total = money(
+        sum((money(payment.amount) for payment in payments), ZERO)
+    )
+
+    return {
+        "employee_id": employee.id,
+        "name": employee.name,
+        "year": selected_year,
+        "years": sorted(available_years, reverse=True),
+        "yearly_total": as_float(yearly_total),
+        "yearly_count": len(payments),
+        "by_month": by_month,
+        "payments": [
+            {
+                "id": dp.id,
+                "amount": as_float(dp.amount),
+                "payment_date": dp.payment_date.isoformat(),
+                "notes": dp.notes,
+                "registered_by": dp.registered_by.name if dp.registered_by else None,
+            }
+            for dp in payments
         ],
     }
 

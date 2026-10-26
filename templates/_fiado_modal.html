@@ -1,0 +1,42 @@
+<div id="fiado-modal" class="modal" style="display:none;">
+    <div class="modal-content">
+        <h3>Vender Fiado</h3>
+        <p style="font-size:13px;color:var(--text-muted);margin-bottom:12px;">
+            Esta comanda será convertida em um consignado. É obrigatório vincular um cliente cadastrado.
+        </p>
+        <div class="payment-summary" style="padding:10px 12px;margin-bottom:12px;">
+            <div class="summary-row">
+                <span>Taxa de serviço creditada para</span>
+                <strong id="fiado-waiter-credit">Garçom original da comanda</strong>
+            </div>
+        </div>
+        <input type="hidden" id="fiado-order-id">
+        <input type="hidden" id="fiado-customer-id">
+        <div style="position:relative;margin-bottom:10px;">
+            <label class="input-label">Cliente *</label>
+            <div class="form-row" style="position:relative;">
+                <input type="text" id="fiado-customer-name" class="input-field" placeholder="Buscar cliente..." oninput="searchFiadoCustomer(this.value)" autocomplete="off">
+                <button onclick="showAllFiadoCustomerSuggestions()" class="btn-small" title="Ver todos"><i class="bi bi-list"></i></button>
+            </div>
+            <div id="fiado-customer-suggestions" class="autocomplete-list" style="display:none;"></div>
+            <p style="font-size:12px;color:var(--text-muted);margin-top:4px;" id="fiado-create-customer-wrapper">
+                <button type="button" class="btn-link create-customer-inline-btn" onclick="openCreateCustomerForFiado()" style="font-size:12px;color:var(--text-muted);padding:0;background:none;border:none;cursor:pointer;text-decoration:underline;">Cadastrar novo cliente</button>
+            </p>
+        </div>
+        <div id="fiado-service-section" style="margin-bottom:12px;">
+            <label style="display:flex;align-items:center;gap:8px;font-size:13px;cursor:pointer;">
+                <input type="checkbox" id="fiado-apply-service-charge" onchange="toggleFiadoServiceSection()" style="width:18px;height:18px;accent-color:var(--accent);">
+                Aplicar taxa de serviço (<span id="fiado-service-pct-label">10</span>%)
+            </label>
+            <div id="fiado-service-custom-wrap" style="display:none;margin-top:8px;">
+                <label class="input-label">Gorjeta fixa (R$) — opcional</label>
+                <input type="number" id="fiado-service-custom" class="input-field" step="0.01" min="0" placeholder="0,00">
+            </div>
+        </div>
+        <p id="fiado-error" class="error-msg" style="display:none;"></p>
+        <div style="display:flex;gap:8px;margin-top:12px;">
+            <button onclick="submitFiado()" class="btn-primary-full" id="fiado-submit-btn" style="flex:1;">Confirmar Fiado</button>
+            <button onclick="closeFiadoModal()" class="btn-secondary-full" style="flex:1;">Cancelar</button>
+        </div>
+    </div>
+</div>

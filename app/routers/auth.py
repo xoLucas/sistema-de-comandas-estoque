@@ -1,3 +1,5 @@
+from datetime import datetime, timezone
+
 from fastapi import APIRouter, Depends, HTTPException
 from pydantic import BaseModel
 from sqlalchemy import select
@@ -26,6 +28,9 @@ async def login(req: LoginRequest, db: AsyncSession = Depends(get_db)):
     user = result.scalars().first()
 
     if not user or not verify_password(req.password, user.password_hash):
+        raise HTTPException(status_code=401, detail="Usuário ou senha inválidos")
+
+    if user.is_hidden:
         raise HTTPException(status_code=401, detail="Usuário ou senha inválidos")
 
     if not user.is_active:
@@ -87,7 +92,11 @@ async def list_users(
     if user.role != "gerente":
         raise HTTPException(status_code=403, detail="Acesso restrito ao gerente")
 
-    result = await db.execute(select(User).order_by(User.name))
+    result = await db.execute(
+        select(User)
+        .where(User.is_hidden == False)
+        .order_by(User.name)
+    )
     users = result.scalars().all()
 
     return [
@@ -265,6 +274,11 @@ async def delete_user(
     if not target:
         raise HTTPException(status_code=404, detail="Usuário não encontrado")
 
-    await db.delete(target)
+    if target.is_hidden:
+        raise HTTPException(status_code=404, detail="Usuário não encontrado")
+
+    target.is_hidden = True
+    target.is_active = False
+    target.hidden_at = datetime.now(timezone.utc)
     await db.commit()
-    return {"message": "Usuário excluído com sucesso"}
+    return {"message": "Usuário removido da lista com sucesso"}

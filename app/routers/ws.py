@@ -24,7 +24,10 @@ async def _get_user_from_token(token: str) -> User | None:
         return None
     async with async_session() as db:
         result = await db.execute(select(User).where(User.id == int(user_id)))
-        return result.scalars().first()
+        user = result.scalars().first()
+        if user and user.is_hidden:
+            return None
+        return user
 
 
 async def _build_table_payload(table_id: int) -> dict | None:

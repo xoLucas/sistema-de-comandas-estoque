@@ -44,6 +44,11 @@ from app.services.consignment_service import fetch_consignment_payments
 from app.services.money_service import ZERO, as_float, money, rate
 from app.services.payment_service import display_credit_name
 from app.services.refund_service import refund_full_order
+from app.services.refund_reporting_service import (
+    refund_from_cancelled_consignment,
+    refund_reverses_product_metrics,
+    refund_reverses_product_metrics_clause,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -95,6 +100,11 @@ def serialize_order_sale(order: Order) -> dict:
     payment_method_label = PAYMENT_LABELS.get(
         order.payment_method or "nao_informado", order.payment_method or "Não Informado"
     )
+    net_partial_paid = money(
+        money(order.partial_payment) + money(order.partial_service_charge)
+    )
+    if final == ZERO and net_partial_paid > ZERO and order.payment_method != "fiado":
+        payment_method_label = "Pago em parciais"
     payment_details = []
     if canonical_payments:
         for idx, payment in enumerate(canonical_payments, start=1):
@@ -540,11 +550,15 @@ async def compute_period_profit(start: datetime, end: datetime, db: AsyncSession
         )
         .join(PaymentRefund, PaymentRefund.id == PaymentRefundItem.refund_id)
         .join(Order, Order.id == PaymentRefund.order_id, isouter=True)
+        .join(
+            ConsignmentOrder,
+            ConsignmentOrder.id == PaymentRefund.consignment_order_id,
+            isouter=True,
+        )
         .where(
             PaymentRefund.created_at >= start,
             PaymentRefund.created_at <= end,
-            PaymentRefund.sale_was_recognized == True,
-            _refund_reverses_active_sale(),
+            refund_reverses_product_metrics_clause(),
         )
     )
     total_sales = money(total_sales - money(refunded_product))
@@ -626,8 +640,9 @@ async def _consignment_cogs_in_period(
     """Full COGS (frozen unit_cost) of consignments CREATED in the period.
 
     Cost is recognized when the credit sale happens, not when payments arrive.
-    Canceled consignments with returned stock are excluded unless they were
-    canceled by a financial refund, which is reversed in the refund period.
+    Cancelled consignments are excluded from every period (their stock returns
+    and the sale is treated as if it never existed); their refunds therefore do
+    not reverse cost again.
     """
     result = await db.execute(
         select(ConsignmentOrderItem)
@@ -635,11 +650,7 @@ async def _consignment_cogs_in_period(
         .where(
             ConsignmentOrder.created_at >= start,
             ConsignmentOrder.created_at <= end,
-            or_(
-                ConsignmentOrder.status != "cancelado",
-                ConsignmentOrder.source_order.has(Order.is_estorno == True),
-                ConsignmentOrder.refunds.any(),
-            ),
+            ConsignmentOrder.status != "cancelado",
         )
         .options(selectinload(ConsignmentOrderItem.product))
     )
@@ -881,11 +892,7 @@ async def _add_consignment_sale_rankings(
         .where(
             ConsignmentOrder.created_at >= start,
             ConsignmentOrder.created_at <= end,
-            or_(
-                ConsignmentOrder.status != "cancelado",
-                ConsignmentOrder.source_order.has(Order.is_estorno == True),
-                ConsignmentOrder.refunds.any(),
-            ),
+            ConsignmentOrder.status != "cancelado",
         )
         .options(
             selectinload(ConsignmentOrder.items).selectinload(
@@ -981,7 +988,7 @@ async def _apply_refunds_to_report(
             sum((item.product_amount for item in refund.items), ZERO)
         )
         waiter_name = display_credit_name(refund.credited_waiter_name)
-        if refund.sale_was_recognized:
+        if refund.sale_was_recognized and not refund_from_cancelled_consignment(refund):
             waiter_totals[waiter_name]["sales"] = money(
                 waiter_totals[waiter_name]["sales"] - reversed_sale_product
             )
@@ -1001,7 +1008,7 @@ async def _apply_refunds_to_report(
                     table_totals[table_label]["total"] - reversed_sale_product
                 )
 
-        if refund.sale_was_recognized and not estornada_direct:
+        if refund_reverses_product_metrics(refund):
             for item in refund.items:
                 item_cost = money(item.unit_cost * item.quantity)
                 report["summary"]["total_cogs"] = money(

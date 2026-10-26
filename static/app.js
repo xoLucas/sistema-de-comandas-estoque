@@ -135,6 +135,35 @@ function round(value, decimals = 2) {
     return Math.round((parseFloat(value || 0) + Number.EPSILON) * factor) / factor;
 }
 
+function calculateServiceAmount(baseAmount, applyServiceCharge, serviceChargeCustom, serviceChargePct) {
+    if (!applyServiceCharge) return 0;
+    const custom = Number(serviceChargeCustom) || 0;
+    return custom > 0
+        ? roundMoney(custom)
+        : percentageMoney(baseAmount, serviceChargePct);
+}
+
+function calculatePaymentTotals(order, applyServiceCharge, serviceChargeCustom, serviceChargePct) {
+    const total = roundMoney(order?.total || 0);
+    const paidProduct = roundMoney(order?.partial_payment || 0);
+    const paidService = roundMoney(order?.partial_service_charge || 0);
+    const remainingProduct = Math.max(0, roundMoney(total - paidProduct));
+    const service = calculateServiceAmount(
+        remainingProduct,
+        applyServiceCharge,
+        serviceChargeCustom,
+        serviceChargePct
+    );
+    return {
+        total,
+        paidProduct,
+        paidService,
+        remainingProduct,
+        service: roundMoney(service),
+        final: roundMoney(remainingProduct + service),
+    };
+}
+
 function createRequestKey(prefix = 'request') {
     if (window.crypto && typeof window.crypto.randomUUID === 'function') {
         return window.crypto.randomUUID();
@@ -347,6 +376,10 @@ function connectTablesWebSocket() {
             const msg = JSON.parse(event.data);
             if (msg.type === 'table_update' && msg.data) {
                 updateTableCard(msg.data);
+                return;
+            }
+            if (msg.type === 'tables_reordered') {
+                loadTables();
             }
         } catch (err) {
             console.error('WS message error', err);
@@ -1502,14 +1535,29 @@ async function removeItemFromRound(productId, roundId) {
 // ====== PARTIAL PAYMENT ======
 let partialPaymentMode = 'value'; // 'value' | 'items'
 let partialPaymentRequestKey = null;
+let partialPaymentContext = null;
 
-function getCurrentOrderPedidos() {
-    const order = getCurrentOrder();
-    return order ? order.pedidos : (currentTableData ? currentTableData.pedidos : []);
+function isBalcaoPage() {
+    return document.body.classList.contains('balcao-page');
+}
+
+function getActivePaymentOrder() {
+    if (isBalcaoPage()) return balcaoCurrentOrder;
+    return getCurrentOrder() || currentTableData;
+}
+
+function getActivePaymentOrderId() {
+    if (isBalcaoPage()) return balcaoCurrentOrder ? balcaoCurrentOrder.order_id : null;
+    return currentOrderId;
+}
+
+function getActivePaymentPedidos() {
+    const order = getActivePaymentOrder();
+    return order && order.pedidos ? order.pedidos : [];
 }
 
 function countPaidItems() {
-    const pedidos = getCurrentOrderPedidos();
+    const pedidos = getActivePaymentPedidos();
     if (!pedidos) return 0;
     let count = 0;
     pedidos.forEach(p => p.items.forEach(i => {
@@ -1519,15 +1567,19 @@ function countPaidItems() {
 }
 
 function countTotalItems() {
-    const pedidos = getCurrentOrderPedidos();
+    const pedidos = getActivePaymentPedidos();
     if (!pedidos) return 0;
     let count = 0;
     pedidos.forEach(p => count += p.items.length);
     return count;
 }
 
+function refreshActivePaymentView() {
+    return isBalcaoPage() ? loadBalcaoDetail() : loadTableDetail();
+}
+
 function getRemainingAmount(includeServiceCharge = false, customService = null) {
-    const order = getCurrentOrder() || currentTableData || {};
+    const order = getActivePaymentOrder() || {};
     const total = order.total || 0;
     const paid = order.partial_payment || 0;
     const serviceChargePct = getSettingFloat('service_charge_pct', 10);
@@ -1556,7 +1608,7 @@ function switchPartialMode(mode) {
 
 function renderPartialPaymentItems() {
     const container = document.getElementById('partial-payment-items');
-    const pedidos = getCurrentOrderPedidos();
+    const pedidos = getActivePaymentPedidos();
     if (!container || !pedidos) return;
 
     let rowsHtml = '';
@@ -1646,8 +1698,19 @@ function escapeHtml(text) {
 }
 
 function showPartialPaymentModal() {
-    const order = getCurrentOrder();
+    const order = getActivePaymentOrder();
     if (!order) return;
+
+    const remaining = getRemainingAmount(false);
+    if (isBalcaoPage() && remaining.product <= 0) {
+        alert('A comanda já está totalmente paga. Estorne um pagamento antes de registrar outro parcial.');
+        return;
+    }
+
+    partialPaymentContext = {
+        orderId: getActivePaymentOrderId(),
+        refresh: isBalcaoPage() ? loadBalcaoDetail : loadTableDetail,
+    };
 
     document.getElementById('partial-total-account').textContent = formatCurrency(order.total || 0);
     document.getElementById('partial-already-paid').textContent = formatCurrency(order.partial_payment || 0);
@@ -1660,6 +1723,7 @@ function showPartialPaymentModal() {
     if (partialCustomInput) partialCustomInput.value = '';
     const partialCustomSection = document.getElementById('partial-custom-service-section');
     if (partialCustomSection) partialCustomSection.style.display = 'none';
+    document.getElementById('partial-payment-error').style.display = 'none';
 
     populateCardMachineSelect('partial');
     partialPaymentRequestKey = createRequestKey('partial');
@@ -1687,7 +1751,7 @@ function updatePartialPaymentSummary() {
         document.getElementById('partial-selected-total').textContent = formatCurrency(subtotal);
     }
 
-    const service = applyService ? (customValue > 0 ? roundMoney(customValue) : percentageMoney(abater, serviceChargePct)) : 0;
+    const service = calculateServiceAmount(abater, applyService, customValue, serviceChargePct);
     const totalAPagar = roundMoney(abater + service);
 
     const abaterDisplay = document.getElementById('partial-abater-display');
@@ -1748,11 +1812,6 @@ async function submitPartialPayment() {
             errorEl.style.display = 'block';
             return;
         }
-        if (customService > 0 && abater <= customService) {
-            errorEl.textContent = 'A gorjeta personalizada não pode ser maior ou igual ao valor a abater';
-            errorEl.style.display = 'block';
-            return;
-        }
     } else {
         const itemsResult = getItemsPaymentSubtotal();
         abater = itemsResult.subtotal;
@@ -1765,8 +1824,15 @@ async function submitPartialPayment() {
     }
 
     const serviceChargePct = getSettingFloat('service_charge_pct', 10);
-    const service = applyService ? (customService > 0 ? roundMoney(customService) : percentageMoney(abater, serviceChargePct)) : 0;
+    const service = calculateServiceAmount(abater, applyService, customService, serviceChargePct);
     const totalAPagar = roundMoney(abater + service);
+
+    const orderId = partialPaymentContext ? partialPaymentContext.orderId : getActivePaymentOrderId();
+    if (!orderId) {
+        errorEl.textContent = 'Nenhuma comanda aberta para receber o pagamento';
+        errorEl.style.display = 'block';
+        return;
+    }
 
     const tendered = parseFloat(tenderedInput?.value || 0);
     const remainingBase = getRemainingAmount(false);
@@ -1790,12 +1856,14 @@ async function submitPartialPayment() {
         }
     }
 
+    const submitBtn = document.getElementById('partial-payment-submit-btn');
+    if (submitBtn) submitBtn.disabled = true;
     try {
         const res = await apiFetch(API_BASE + '/comanda/pagamento-parcial', {
             method: 'POST',
             body: JSON.stringify({
                 table_id: TABLE_ID,
-                order_id: currentOrderId,
+                order_id: orderId,
                 amount: round(totalAPagar, 2),
                 payment_method: method,
                 card_machine: cardMachine,
@@ -1820,11 +1888,19 @@ async function submitPartialPayment() {
         }
         partialPaymentRequestKey = null;
         closePartialPaymentModal();
-        loadTableDetail();
+        const refresh = partialPaymentContext ? partialPaymentContext.refresh : refreshActivePaymentView;
+        partialPaymentContext = null;
+        try {
+            await refresh();
+        } catch (refreshError) {
+            console.error('Pagamento registrado, mas falhou ao atualizar a tela:', refreshError);
+        }
     } catch (err) {
         console.error('Erro pagamento parcial:', err);
         errorEl.textContent = 'Erro ao registrar pagamento: ' + (err.message || 'tente novamente');
         errorEl.style.display = 'block';
+    } finally {
+        if (submitBtn) submitBtn.disabled = false;
     }
 }
 
@@ -2098,24 +2174,17 @@ async function showCloseModal() {
     if (!order) return;
     closeOrderRequestKey = createRequestKey('close');
 
-    const total = order.total || 0;
-    const paid = order.partial_payment || 0;
-    const paidService = order.partial_service_charge || 0;
     const serviceChargePct = getSettingFloat('service_charge_pct', 10);
-    const service = 0;
-    const serviceLabel = serviceChargePct + '% Serviço';
-    const remainingProduct = Math.max(0, roundMoney(total - paid));
-    const remainingService = Math.max(0, service - paidService);
-    const final = remainingProduct + remainingService;
+    const totals = calculatePaymentTotals(order, false, 0, serviceChargePct);
 
     document.getElementById('close-summary').innerHTML = `
         <div class="payment-summary">
-            <div class="summary-row"><span>Total Produtos</span><span>${formatCurrency(total)}</span></div>
-            <div class="summary-row"><span>${serviceLabel}</span><span id="close-service-display">${formatCurrency(service)}</span></div>
-            <div class="summary-row"><span>Já Pago (produtos)</span><span>- ${formatCurrency(paid)}</span></div>
-            ${paidService > 0 ? `<div class="summary-row"><span>Já Pago (serviço)</span><span>- ${formatCurrency(paidService)}</span></div>` : ''}
+            <div class="summary-row"><span>Total Produtos</span><span>${formatCurrency(totals.total)}</span></div>
+            <div class="summary-row"><span id="close-service-label">${serviceChargePct}% Serviço</span><span id="close-service-display">${formatCurrency(0)}</span></div>
+            <div class="summary-row"><span>Já Pago (produtos)</span><span>- ${formatCurrency(totals.paidProduct)}</span></div>
+            ${totals.paidService > 0 ? `<div class="summary-row"><span>Já Pago (serviço)</span><span>- ${formatCurrency(totals.paidService)}</span></div>` : ''}
             <div class="summary-row" style="font-weight:700;font-size:15px;color:var(--text);border-top:1px solid var(--border-accent);padding-top:8px;margin-top:6px;">
-                <span>Total Final</span><span id="close-final-display" style="color:var(--accent);">${formatCurrency(final)}</span>
+                <span>Total Final</span><span id="close-final-display" style="color:var(--accent);">${formatCurrency(totals.final)}</span>
             </div>
         </div>
     `;
@@ -2129,7 +2198,7 @@ async function showCloseModal() {
 
     populateCardMachineSelect('close');
 
-    document.getElementById('close-tendered-amount').value = remainingProduct.toFixed(2);
+    document.getElementById('close-tendered-amount').value = totals.remainingProduct.toFixed(2);
     closeTenderedTouched = false;
 
     const isManager = hasRole('gerente');
@@ -2147,19 +2216,21 @@ async function showCloseModal() {
 
 function updateCloseTotal() {
     const order = getCurrentOrder() || currentTableData || {};
-    const total = order.total || 0;
-    const paid = order.partial_payment || 0;
     const apply = document.getElementById('apply-service-charge').checked;
     const customSection = document.getElementById('close-custom-service-section');
     if (customSection) customSection.style.display = apply ? 'block' : 'none';
     const serviceChargePct = getSettingFloat('service_charge_pct', 10);
-    const remainingProduct = Math.max(0, total - paid);
     const customValue = apply ? parseFloat(document.getElementById('close-service-custom')?.value || 0) : 0;
-    const service = apply ? (customValue > 0 ? roundMoney(customValue) : percentageMoney(remainingProduct, serviceChargePct)) : 0;
-    const final = roundMoney(remainingProduct + service);
+    const totals = calculatePaymentTotals(order, apply, customValue, serviceChargePct);
 
-    document.getElementById('close-service-display').textContent = formatCurrency(service);
-    document.getElementById('close-final-display').textContent = formatCurrency(final);
+    const serviceLabel = document.getElementById('close-service-label');
+    if (serviceLabel) {
+        serviceLabel.textContent = customValue > 0
+            ? 'Gorjeta'
+            : serviceChargePct + '% Serviço';
+    }
+    document.getElementById('close-service-display').textContent = formatCurrency(totals.service);
+    document.getElementById('close-final-display').textContent = formatCurrency(totals.final);
 
     const method = document.getElementById('close-payment-method')?.value || 'dinheiro';
     const cashSection = document.getElementById('close-cash-section');
@@ -2170,10 +2241,10 @@ function updateCloseTotal() {
     const tenderedInput = document.getElementById('close-tendered-amount');
     if (method === 'dinheiro' && tenderedInput) {
         if (!closeTenderedTouched) {
-            tenderedInput.value = final.toFixed(2);
+            tenderedInput.value = totals.final.toFixed(2);
         }
         const tendered = parseFloat(tenderedInput.value || 0);
-        const change = Math.max(0, roundMoney(tendered - final));
+        const change = Math.max(0, roundMoney(tendered - totals.final));
         document.getElementById('close-change').textContent = formatCurrency(change);
     }
 }
@@ -2197,6 +2268,7 @@ function openFiadoFromCloseModal() {
         ? waiterInput.value.trim()
         : (order.waiter_name || currentTableData?.waiter_name || '');
     closeCloseModal();
+    fiadoAfterSuccess = { type: 'redirect', url: '/consignados' };
     const currentCustomerId = currentTableData?.customer_id || order.customer_id || null;
     const currentCustomerName = currentTableData?.customer_name || order.customer_name || '';
     showFiadoModal(order.id, currentCustomerId, currentCustomerName, waiterId, waiterName);
@@ -2937,6 +3009,7 @@ async function submitBatchLoad() {
 
 // ====== PRODUCT DETAIL / EDIT ======
 let currentProductId = null;
+let currentProductLinkedPacks = [];
 let productSuppliersCache = [];
 
 function calculateProductPrice() {
@@ -2960,7 +3033,7 @@ function calculateProductMargin() {
 let packUnitProductsCache = [];
 async function loadPackUnitProducts() {
     try {
-        const res = await apiFetch(API_BASE + '/produtos?active_only=true');
+        const res = await apiFetch(API_BASE + '/produtos?active_only=false');
         const products = await res.json();
         packUnitProductsCache = products.filter(p => !p.is_pack);
     } catch (err) {
@@ -2974,7 +3047,7 @@ function renderPackUnitSelect(selectedId = null) {
     packUnitProductsCache.forEach(p => {
         const opt = document.createElement('option');
         opt.value = p.id;
-        opt.textContent = `${p.name} (estoque: ${p.stock})`;
+        opt.textContent = `${p.name} (estoque: ${p.stock})${p.active ? '' : ' — inativo'}`;
         if (selectedId && p.id === selectedId) opt.selected = true;
         select.appendChild(opt);
     });
@@ -3019,12 +3092,14 @@ function renderProductSuppliers(selectedIds = []) {
 
 async function openProductDetail(productId) {
     currentProductId = productId;
+    currentProductLinkedPacks = [];
     await Promise.all([loadProductSuppliers(), loadPackUnitProducts(), loadCategories()]);
     renderCategorySelect();
     try {
         const res = await apiFetch(API_BASE + '/estoque/' + productId);
         const product = await res.json();
         if (product.error) { alert(product.error); return; }
+        currentProductLinkedPacks = product.linked_packs || [];
 
         document.getElementById('product-modal-title').textContent = product.name;
         document.getElementById('product-id').value = product.id;
@@ -3063,6 +3138,7 @@ async function openProductDetail(productId) {
 
 async function showProductModal() {
     currentProductId = null;
+    currentProductLinkedPacks = [];
     await Promise.all([loadProductSuppliers(), loadPackUnitProducts(), loadCategories()]);
     renderCategorySelect();
     document.getElementById('product-modal-title').textContent = 'Novo Produto';
@@ -3140,6 +3216,21 @@ async function submitProduct() {
         document.getElementById('product-error').textContent = 'Nome e categoria são obrigatórios';
         document.getElementById('product-error').style.display = 'block';
         return;
+    }
+
+    if (!isPack && payload.active === false) {
+        const activeLinkedPacks = currentProductLinkedPacks.filter(p => p.active);
+        if (activeLinkedPacks.length > 0) {
+            const count = activeLinkedPacks.length;
+            const names = activeLinkedPacks.map(p => p.name).join(', ');
+            const consequence = count === 1
+                ? 'engradado ativo vinculado também será inativado'
+                : 'engradados ativos vinculados também serão inativados';
+            const confirmed = confirm(
+                `Ao inativar este produto unitário, ${count} ${consequence}:\n\n${names}\n\nDeseja continuar?`
+            );
+            if (!confirmed) return;
+        }
     }
 
     const url = API_BASE + '/estoque' + (id ? '/' + id : '');
@@ -4786,6 +4877,9 @@ async function submitSetting(key) {
 
 // ====== EMPLOYEES ======
 let employeesCache = [];
+let employeeDashboardEmployeeId = null;
+let employeeDashboardRequestId = 0;
+let employeeMonthChart = null;
 
 function formatDateTimeLocal(date) {
     return new Date(date.getTime() - date.getTimezoneOffset() * 60000).toISOString().slice(0, 16);
@@ -4827,11 +4921,10 @@ async function loadEmployees() {
                 </div>
                 <div class="employee-actions">
                     <button onclick="showDailyPaymentModal(${e.id}, '${e.name.replace(/'/g, "\\'")}')" class="btn-small">Pagar Diária</button>
-                    <button onclick="showEmployeeHistory(${e.id})" class="btn-small">Histórico</button>
+                    <button onclick="openEmployeeDashboard(${e.id})" class="btn-small">Pagamentos</button>
                     <button onclick="editEmployee(${e.id})" class="btn-small">Editar</button>
                     <button onclick="deleteEmployee(${e.id})" class="btn-small btn-danger">Excluir</button>
                 </div>
-                <div id="employee-history-${e.id}" class="employee-history" style="display:none;"></div>
             </div>
         `).join('');
     } catch (err) {
@@ -4985,61 +5078,209 @@ async function submitDailyPayment() {
             })
         });
         const data = await res.json();
-        if (data.error) {
-            errorEl.textContent = data.error;
+        if (!res.ok || data.error) {
+            errorEl.textContent = data.error || 'Erro ao registrar diária';
             errorEl.style.display = 'block';
             return;
         }
         closeDailyPaymentModal();
-        showEmployeeHistory(employeeId);
+        const paidYear = dateValue ? parseInt(dateValue.slice(0, 4), 10) : null;
+        await openEmployeeDashboard(
+            parseInt(employeeId, 10),
+            Number.isNaN(paidYear) ? null : paidYear
+        );
     } catch (err) {
         errorEl.textContent = 'Erro ao registrar diária';
         errorEl.style.display = 'block';
     }
 }
 
-async function showEmployeeHistory(employeeId) {
-    const historyEl = document.getElementById('employee-history-' + employeeId);
-    if (!historyEl) return;
-
-    const isVisible = historyEl.style.display === 'block';
-    if (isVisible) {
-        historyEl.style.display = 'none';
-        return;
+function destroyEmployeeMonthChart() {
+    if (employeeMonthChart) {
+        employeeMonthChart.destroy();
+        employeeMonthChart = null;
     }
+}
+
+function closeEmployeeDashboardModal() {
+    const modal = document.getElementById('employee-dashboard-modal');
+    if (modal) modal.style.display = 'none';
+    employeeDashboardRequestId += 1;
+    destroyEmployeeMonthChart();
+    employeeDashboardEmployeeId = null;
+}
+
+async function openEmployeeDashboard(employeeId, year = null) {
+    const employee = employeesCache.find(e => Number(e.id) === Number(employeeId));
+    if (!employee) return;
+
+    employeeDashboardEmployeeId = employeeId;
+    document.getElementById('employee-dashboard-title').textContent =
+        'Pagamentos: ' + employee.name;
+    document.getElementById('employee-dashboard-year').innerHTML = '';
+    document.getElementById('employee-year-total').textContent = formatCurrency(0);
+    document.getElementById('employee-year-count').textContent = '0';
+    document.getElementById('employee-dashboard-modal').style.display = 'flex';
+    await loadEmployeeDashboard(year);
+}
+
+async function loadEmployeeDashboard(year = null) {
+    if (!employeeDashboardEmployeeId) return;
+
+    const requestId = ++employeeDashboardRequestId;
+    const errorEl = document.getElementById('employee-dashboard-error');
+    const yearSelect = document.getElementById('employee-dashboard-year');
+    const historyEl = document.getElementById('employee-payment-history');
+    const requestedYear = year !== null && year !== undefined
+        ? year
+        : (yearSelect.value ? parseInt(yearSelect.value, 10) : null);
+    const params = requestedYear
+        ? '?year=' + encodeURIComponent(requestedYear)
+        : '';
+
+    errorEl.style.display = 'none';
+    historyEl.innerHTML = '<div class="loading">Carregando...</div>';
 
     try {
-        const res = await apiFetch(API_BASE + '/funcionarios/' + employeeId);
+        const res = await apiFetch(
+            API_BASE + '/funcionarios/' + employeeDashboardEmployeeId + '/dashboard' + params
+        );
         const data = await res.json();
-        if (data.error) {
-            historyEl.innerHTML = '<div class="error-msg">' + data.error + '</div>';
-            historyEl.style.display = 'block';
+        if (requestId !== employeeDashboardRequestId) return;
+
+        if (!res.ok || data.error) {
+            errorEl.textContent = data.error || 'Erro ao carregar pagamentos';
+            errorEl.style.display = 'block';
+            historyEl.innerHTML = '';
+            document.getElementById('employee-year-total').textContent = formatCurrency(0);
+            document.getElementById('employee-year-count').textContent = '0';
+            destroyEmployeeMonthChart();
             return;
         }
 
-        const totalRes = await apiFetch(API_BASE + '/funcionarios/' + employeeId + '/total-diarias');
-        const totalData = await totalRes.json();
+        const years = data.years || [data.year];
+        yearSelect.innerHTML = years.map(y => `
+            <option value="${y}" ${Number(y) === Number(data.year) ? 'selected' : ''}>${y}</option>
+        `).join('');
 
-        const payments = data.daily_payments || [];
-        const listHtml = payments.length === 0
-            ? '<p class="empty-msg" style="margin-top:8px;">Nenhuma diária paga</p>'
-            : payments.map(p => `
-                <div class="history-row">
-                    <span>${new Date(p.payment_date).toLocaleString('pt-BR', { day:'2-digit', month:'2-digit', hour:'2-digit', minute:'2-digit' })}</span>
-                    <span>${formatCurrency(p.amount)}</span>
-                    <span style="font-size:11px;color:var(--text-muted);">${p.notes || ''}</span>
-                </div>
-            `).join('');
+        document.getElementById('employee-year-total').textContent =
+            formatCurrency(data.yearly_total || 0);
+        document.getElementById('employee-year-count').textContent =
+            data.yearly_count || 0;
 
-        historyEl.innerHTML = `
-            <div class="history-total">Total pago: ${formatCurrency(totalData.total_paid)}</div>
-            <div class="history-list">${listHtml}</div>
-        `;
-        historyEl.style.display = 'block';
+        renderEmployeeMonthChart(data.by_month || []);
+        renderEmployeePaymentHistory(data.payments || [], data.year);
     } catch (err) {
-        historyEl.innerHTML = '<div class="error-msg">Erro ao carregar histórico</div>';
-        historyEl.style.display = 'block';
+        if (requestId !== employeeDashboardRequestId) return;
+        errorEl.textContent = 'Erro ao carregar pagamentos';
+        errorEl.style.display = 'block';
+        historyEl.innerHTML = '';
+        document.getElementById('employee-year-total').textContent = formatCurrency(0);
+        document.getElementById('employee-year-count').textContent = '0';
+        destroyEmployeeMonthChart();
     }
+}
+
+function renderEmployeeMonthChart(byMonth) {
+    const container = document.getElementById('employee-month-chart');
+    if (!container) return;
+
+    destroyEmployeeMonthChart();
+    container.innerHTML = '<canvas id="employee-month-chart-canvas"></canvas>';
+    const canvas = document.getElementById('employee-month-chart-canvas');
+    if (!canvas) return;
+
+    employeeMonthChart = new Chart(canvas.getContext('2d'), {
+        type: 'bar',
+        data: {
+            labels: byMonth.map(month => month.label),
+            datasets: [{
+                label: 'Pago',
+                data: byMonth.map(month => month.total || 0),
+                backgroundColor: DASHBOARD_COLORS.primary,
+                borderColor: DASHBOARD_COLORS.primary,
+                borderWidth: 0,
+                borderRadius: 6,
+                borderSkipped: false,
+            }]
+        },
+        options: {
+            responsive: true,
+            maintainAspectRatio: false,
+            plugins: {
+                legend: { display: false },
+                tooltip: {
+                    backgroundColor: 'rgba(13, 17, 23, 0.95)',
+                    titleColor: DASHBOARD_COLORS.text,
+                    bodyColor: DASHBOARD_COLORS.text,
+                    borderColor: 'rgba(255,255,255,0.1)',
+                    borderWidth: 1,
+                    padding: 10,
+                    displayColors: false,
+                    callbacks: {
+                        label: function(context) {
+                            return 'Pago: ' + formatCurrency(context.raw || 0);
+                        },
+                        afterLabel: function(context) {
+                            const item = byMonth[context.dataIndex];
+                            const count = item ? item.count : 0;
+                            return count + (count === 1 ? ' pagamento' : ' pagamentos');
+                        }
+                    }
+                }
+            },
+            scales: {
+                x: {
+                    ticks: { color: DASHBOARD_COLORS.text, font: { size: 11 } },
+                    grid: { display: false }
+                },
+                y: {
+                    beginAtZero: true,
+                    ticks: {
+                        color: DASHBOARD_COLORS.text,
+                        font: { size: 11 },
+                        callback: function(value) {
+                            return 'R$ ' + Number(value).toLocaleString('pt-BR', {
+                                maximumFractionDigits: 0,
+                            });
+                        }
+                    },
+                    grid: { color: DASHBOARD_COLORS.grid }
+                }
+            }
+        }
+    });
+}
+
+function renderEmployeePaymentHistory(payments, year) {
+    const historyEl = document.getElementById('employee-payment-history');
+    if (!historyEl) return;
+
+    if (!payments.length) {
+        historyEl.innerHTML = '<p class="empty-msg">Nenhum pagamento em ' + year + '</p>';
+        return;
+    }
+
+    historyEl.innerHTML = payments.map(payment => {
+        const dateLabel = new Date(payment.payment_date).toLocaleString('pt-BR', {
+            day: '2-digit',
+            month: '2-digit',
+            hour: '2-digit',
+            minute: '2-digit',
+        });
+        const details = [
+            payment.registered_by ? 'por ' + payment.registered_by : '',
+            payment.notes || '',
+        ].filter(Boolean).join(' · ');
+
+        return `
+            <div class="history-row">
+                <span>${dateLabel}</span>
+                <span>${formatCurrency(payment.amount)}</span>
+                <span style="font-size:11px;color:var(--text-muted);">${escapeHtml(details)}</span>
+            </div>
+        `;
+    }).join('');
 }
 
 // ====== CUSTOMERS ======
@@ -6478,6 +6719,7 @@ let fiadoOrderId = null;
 let fiadoCustomerId = null;
 let fiadoWaiterId = null;
 let fiadoCustomerSearchDebounce = null;
+let fiadoAfterSuccess = null;
 
 function showFiadoModal(orderId, currentCustomerId, currentCustomerName, waiterId = null, waiterName = '') {
     if (!canInitiateConsignment()) {
@@ -6491,6 +6733,7 @@ function showFiadoModal(orderId, currentCustomerId, currentCustomerName, waiterI
     document.getElementById('fiado-customer-id').value = currentCustomerId || '';
     document.getElementById('fiado-customer-name').value = currentCustomerName || '';
     document.getElementById('fiado-error').style.display = 'none';
+    hideFiadoCustomerSuggestions();
     const applyEl = document.getElementById('fiado-apply-service-charge');
     if (applyEl) applyEl.checked = false;
     const customEl = document.getElementById('fiado-service-custom');
@@ -6516,6 +6759,7 @@ function closeFiadoModal() {
     fiadoOrderId = null;
     fiadoCustomerId = null;
     fiadoWaiterId = null;
+    fiadoAfterSuccess = null;
 }
 
 function renderFiadoCustomerSuggestions(customers) {
@@ -6607,6 +6851,10 @@ async function submitFiado() {
     const customEl = document.getElementById('fiado-service-custom');
     const serviceCustom = applyServiceCharge && customEl && customEl.value ? parseFloat(customEl.value) : null;
 
+    const afterSuccess = fiadoAfterSuccess;
+    const submitBtn = document.getElementById('fiado-submit-btn');
+    if (submitBtn) submitBtn.disabled = true;
+
     try {
         const res = await apiFetch(API_BASE + '/comanda/' + fiadoOrderId + '/converter-fiado', {
             method: 'POST',
@@ -6624,10 +6872,30 @@ async function submitFiado() {
             return;
         }
         closeFiadoModal();
-        window.location.href = '/consignados';
+        if (afterSuccess && afterSuccess.type === 'balcao') {
+            try {
+                if (afterSuccess.reopen) {
+                    await openBalcaoOrder();
+                } else {
+                    await loadBalcaoDetail();
+                }
+            } catch (refreshError) {
+                console.error('Fiado registrado, mas falhou ao atualizar o balcão:', refreshError);
+            }
+            alert(
+                'Fiado registrado para ' + (data.customer_name || 'cliente') +
+                '.\nTotal: ' + formatCurrency(data.total || 0)
+            );
+        } else {
+            window.location.href = afterSuccess && afterSuccess.url
+                ? afterSuccess.url
+                : '/consignados';
+        }
     } catch (err) {
         errorEl.textContent = 'Erro ao gerar consignado';
         errorEl.style.display = 'block';
+    } finally {
+        if (submitBtn) submitBtn.disabled = false;
     }
 }
 
@@ -6682,6 +6950,9 @@ async function loadBalcaoDetail() {
             balcaoCurrentOrder = null;
             balcaoCurrentCustomerId = null;
             balcaoCurrentCustomerName = null;
+            closeBalcaoCloseModal();
+            closePartialPaymentModal();
+            closeFiadoModal();
             document.getElementById('balcao-status').textContent = 'Balcão fechado';
             renderBalcaoCustomerDisplay();
             renderBalcaoCart(null);
@@ -6696,6 +6967,10 @@ async function loadBalcaoDetail() {
         renderBalcaoCustomerDisplay();
         renderBalcaoCart(data);
         updateBalcaoOperationButtons();
+        const closeModal = document.getElementById('balcao-close-modal');
+        if (closeModal && closeModal.style.display === 'flex') {
+            updateBalcaoChange();
+        }
         loadBalcaoProducts();
     } catch (err) {
         console.error('Erro ao carregar balcão', err);
@@ -6725,9 +7000,34 @@ async function openBalcaoOrder() {
 
 function updateBalcaoOperationButtons() {
     const hasOpenOrder = Boolean(balcaoCurrentOrder && balcaoCurrentOrder.order_id);
+    const totals = calculatePaymentTotals(
+        balcaoCurrentOrder || {},
+        false,
+        0,
+        getSettingFloat('service_charge_pct', 10)
+    );
+    const hasItems = totals.total > 0;
+    const hasPayments = roundMoney(totals.paidProduct + totals.paidService) > 0;
     const closeSaleButton = document.getElementById('btn-balcao-close');
+    const partialButton = document.getElementById('btn-balcao-partial');
+    const clearButton = document.getElementById('btn-balcao-clear');
     const operationButton = document.getElementById('btn-balcao-operation');
-    if (closeSaleButton) closeSaleButton.disabled = !hasOpenOrder;
+    if (closeSaleButton) {
+        closeSaleButton.disabled = !hasOpenOrder || !hasItems;
+        closeSaleButton.title = !hasOpenOrder || !hasItems ? 'Adicione itens à comanda para finalizar' : '';
+    }
+    if (partialButton) {
+        partialButton.disabled = !hasOpenOrder || totals.remainingProduct <= 0;
+        partialButton.title = !hasOpenOrder || totals.remainingProduct <= 0
+            ? 'Não há valor restante para pagamento parcial'
+            : '';
+    }
+    if (clearButton) {
+        clearButton.disabled = !hasOpenOrder || hasPayments;
+        clearButton.title = hasPayments
+            ? 'Estorne os pagamentos no Financeiro antes de limpar a comanda'
+            : '';
+    }
     if (operationButton) operationButton.textContent = hasOpenOrder ? 'Fechar Balcão' : 'Abrir Balcão';
 }
 
@@ -6924,6 +7224,14 @@ async function clearBalcaoQuantities() {
     if (!balcaoCurrentOrder || !balcaoCurrentOrder.order_id) {
         return;
     }
+    const paid = roundMoney(
+        (Number(balcaoCurrentOrder.partial_payment) || 0) +
+        (Number(balcaoCurrentOrder.partial_service_charge) || 0)
+    );
+    if (paid > 0) {
+        alert('Esta comanda possui pagamentos parciais. Estorne os pagamentos no Financeiro antes de limpá-la.');
+        return;
+    }
     if (!confirm('Deseja cancelar a comanda atual e limpar todos os itens?')) {
         return;
     }
@@ -6961,19 +7269,42 @@ function renderBalcaoCart(order) {
     if (allItems.length === 0) {
         itemsContainer.innerHTML = '<p class="empty-msg">Nenhum item na comanda</p>';
     } else {
-        itemsContainer.innerHTML = allItems.map(item => `
+        itemsContainer.innerHTML = allItems.map(item => {
+            const paidQty = Number(item.paid_quantity) || 0;
+            const paidBadge = paidQty >= item.quantity
+                ? '<span class="item-paid-badge">PAGO</span>'
+                : (paidQty > 0 ? `<span class="item-paid-badge partial">${paidQty}/${item.quantity} pago</span>` : '');
+            return `
             <div class="balcao-cart-item">
                 <div style="flex:1;">
-                    <div style="font-weight:600;">${item.product_name}</div>
+                    <div style="font-weight:600;">${item.product_name}${paidBadge}</div>
                     <div style="font-size:12px;color:var(--text-muted);">${item.quantity}x ${formatCurrency(item.unit_price)}</div>
                 </div>
                 <div style="font-weight:700;">${formatCurrency(item.subtotal)}</div>
             </div>
-        `).join('');
+        `;
+        }).join('');
     }
 
-    const total = order && order.total ? order.total : 0;
-    totalEl.textContent = formatCurrency(total);
+    const totals = calculatePaymentTotals(
+        order || {},
+        false,
+        0,
+        getSettingFloat('service_charge_pct', 10)
+    );
+    totalEl.textContent = formatCurrency(totals.total);
+
+    const partialInfo = document.getElementById('balcao-partial-info');
+    const paidEl = document.getElementById('balcao-paid');
+    const paidServiceRow = document.getElementById('balcao-paid-service-row');
+    const paidServiceEl = document.getElementById('balcao-paid-service');
+    const remainingEl = document.getElementById('balcao-remaining');
+    const hasPayments = roundMoney(totals.paidProduct + totals.paidService) > 0;
+    if (partialInfo) partialInfo.style.display = hasPayments ? 'block' : 'none';
+    if (paidEl) paidEl.textContent = formatCurrency(totals.paidProduct);
+    if (paidServiceRow) paidServiceRow.style.display = totals.paidService > 0 ? 'flex' : 'none';
+    if (paidServiceEl) paidServiceEl.textContent = formatCurrency(totals.paidService);
+    if (remainingEl) remainingEl.textContent = formatCurrency(totals.remainingProduct);
 }
 
 function renderBalcaoCustomerDisplay() {
@@ -7002,59 +7333,146 @@ function showBalcaoCloseModal(reopenAfterSale = true) {
     document.getElementById('balcao-close-total').textContent = formatCurrency(balcaoCurrentOrder.total);
     const applyEl = document.getElementById('balcao-apply-service-charge');
     if (applyEl) applyEl.checked = false;
+    const customEl = document.getElementById('balcao-service-custom');
+    if (customEl) customEl.value = '';
+    const customSection = document.getElementById('balcao-custom-service-section');
+    if (customSection) customSection.style.display = 'none';
     document.getElementById('balcao-close-method').value = 'dinheiro';
+    populateCardMachineSelect('balcao-close');
     balcaoTenderedTouched = false;
-    updateBalcaoChange();
-    document.getElementById('balcao-close-card-section').style.display = 'none';
-    document.getElementById('balcao-close-cash-section').style.display = 'block';
     document.getElementById('balcao-close-error').style.display = 'none';
+    const fiadoButton = document.getElementById('balcao-close-fiado');
+    if (fiadoButton) fiadoButton.style.display = canInitiateConsignment() ? '' : 'none';
     document.getElementById('balcao-close-modal').style.display = 'flex';
+    updateBalcaoChange();
 }
 
 function closeBalcaoCloseModal() {
     document.getElementById('balcao-close-modal').style.display = 'none';
 }
 
-function updateBalcaoCloseMethod() {
-    const method = document.getElementById('balcao-close-method').value;
-    const cardSection = document.getElementById('balcao-close-card-section');
-    const cashSection = document.getElementById('balcao-close-cash-section');
-    if (method === 'cartao_credito' || method === 'cartao_debito') {
-        cardSection.style.display = 'block';
-        cashSection.style.display = 'none';
-    } else if (method === 'pix') {
-        cardSection.style.display = 'none';
-        cashSection.style.display = 'none';
-    } else {
-        cardSection.style.display = 'none';
-        cashSection.style.display = 'block';
+function openFiadoFromBalcaoCloseModal() {
+    const order = balcaoCurrentOrder;
+    if (!order || !order.order_id) return;
+    if (!canInitiateConsignment()) {
+        alert('Acesso restrito');
+        return;
     }
+    const totals = calculatePaymentTotals(
+        order,
+        false,
+        0,
+        getSettingFloat('service_charge_pct', 10)
+    );
+    if (totals.remainingProduct <= 0) {
+        alert('Não há valor restante para vender fiado.');
+        return;
+    }
+
+    const reopenAfterSale = balcaoReopenAfterSale;
+    const applyEl = document.getElementById('balcao-apply-service-charge');
+    const applyServiceCharge = applyEl ? applyEl.checked : false;
+    const customValue = applyServiceCharge
+        ? parseFloat(document.getElementById('balcao-service-custom')?.value || 0) || 0
+        : 0;
+
+    closeBalcaoCloseModal();
+    fiadoAfterSuccess = { type: 'balcao', reopen: reopenAfterSale };
+    showFiadoModal(
+        order.order_id,
+        balcaoCurrentCustomerId,
+        balcaoCurrentCustomerName,
+        null,
+        currentUser ? currentUser.name : 'Operador do balcão'
+    );
+    const fiadoApply = document.getElementById('fiado-apply-service-charge');
+    if (fiadoApply) fiadoApply.checked = applyServiceCharge;
+    const fiadoCustom = document.getElementById('fiado-service-custom');
+    if (fiadoCustom && customValue > 0) fiadoCustom.value = customValue;
+    toggleFiadoServiceSection();
+}
+
+function updateBalcaoCloseMethod() {
+    updateBalcaoChange();
 }
 
 function updateBalcaoChange() {
-    const total = balcaoCurrentOrder ? (Number(balcaoCurrentOrder.total) || 0) : 0;
-    const paid = balcaoCurrentOrder ? (Number(balcaoCurrentOrder.partial_payment) || 0) : 0;
-    const remainingProduct = Math.max(0, roundMoney(total - paid));
     const applyEl = document.getElementById('balcao-apply-service-charge');
     const apply = applyEl ? applyEl.checked : false;
+    const customSection = document.getElementById('balcao-custom-service-section');
+    if (customSection) customSection.style.display = apply ? 'block' : 'none';
+
+    const customValue = apply
+        ? parseFloat(document.getElementById('balcao-service-custom')?.value || 0) || 0
+        : 0;
     const serviceChargePct = getSettingFloat('service_charge_pct', 10);
-    const service = apply ? percentageMoney(remainingProduct, serviceChargePct) : 0;
-    const finalVal = roundMoney(remainingProduct + service);
+    const totals = calculatePaymentTotals(
+        balcaoCurrentOrder || {},
+        apply,
+        customValue,
+        serviceChargePct
+    );
+    const hasPayments = roundMoney(totals.paidProduct + totals.paidService) > 0;
+
+    const totalEl = document.getElementById('balcao-close-total');
+    if (totalEl) totalEl.textContent = formatCurrency(totals.total);
+
+    const paidRow = document.getElementById('balcao-close-paid-row');
+    const paidEl = document.getElementById('balcao-close-paid');
+    if (paidRow) paidRow.style.display = hasPayments ? 'flex' : 'none';
+    if (paidEl) paidEl.textContent = formatCurrency(totals.paidProduct);
+
+    const paidServiceRow = document.getElementById('balcao-close-paid-service-row');
+    const paidServiceEl = document.getElementById('balcao-close-paid-service');
+    if (paidServiceRow) paidServiceRow.style.display = totals.paidService > 0 ? 'flex' : 'none';
+    if (paidServiceEl) paidServiceEl.textContent = formatCurrency(totals.paidService);
 
     const serviceRow = document.getElementById('balcao-service-row');
+    const serviceLabel = document.getElementById('balcao-service-label');
     const serviceEl = document.getElementById('balcao-close-service');
-    if (serviceRow) serviceRow.style.display = apply ? 'flex' : 'none';
-    if (serviceEl) serviceEl.textContent = formatCurrency(service);
+    if (serviceRow) serviceRow.style.display = 'flex';
+    if (serviceLabel) {
+        serviceLabel.innerHTML = customValue > 0
+            ? 'Gorjeta'
+            : `Taxa de serviço (<span data-service-charge-pct>${serviceChargePct}</span>%)`;
+    }
+    if (serviceEl) serviceEl.textContent = formatCurrency(totals.service);
+
     const finalEl = document.getElementById('balcao-close-final');
-    if (finalEl) finalEl.textContent = formatCurrency(finalVal);
+    if (finalEl) finalEl.textContent = formatCurrency(totals.final);
+
+    const fullyPaid = totals.final <= 0;
+    const paymentFields = document.getElementById('balcao-close-payment-fields');
+    const fullyPaidNote = document.getElementById('balcao-fully-paid-note');
+    if (paymentFields) paymentFields.style.display = fullyPaid ? 'none' : 'block';
+    if (fullyPaidNote) fullyPaidNote.style.display = fullyPaid ? 'block' : 'none';
+
+    const method = document.getElementById('balcao-close-method')?.value || 'dinheiro';
+    const cashSection = document.getElementById('balcao-close-cash-section');
+    const machineSection = document.getElementById('balcao-close-card-section');
+    if (!fullyPaid) {
+        if (cashSection) cashSection.style.display = method === 'dinheiro' ? 'block' : 'none';
+        if (machineSection) machineSection.style.display = isCardMethod(method) ? 'block' : 'none';
+    }
 
     const tenderedInput = document.getElementById('balcao-close-tendered');
     if (tenderedInput && !balcaoTenderedTouched) {
-        tenderedInput.value = finalVal.toFixed(2);
+        tenderedInput.value = totals.final.toFixed(2);
     }
     const tendered = parseFloat(tenderedInput ? tenderedInput.value : 0) || 0;
-    const change = Math.max(0, roundMoney(tendered - finalVal));
-    document.getElementById('balcao-close-change').textContent = formatCurrency(change);
+    const change = Math.max(0, roundMoney(tendered - totals.final));
+    const changeEl = document.getElementById('balcao-close-change');
+    if (changeEl) changeEl.textContent = formatCurrency(change);
+
+    const fiadoButton = document.getElementById('balcao-close-fiado');
+    if (fiadoButton) {
+        const canFiado = canInitiateConsignment();
+        fiadoButton.style.display = canFiado ? '' : 'none';
+        fiadoButton.disabled = !canFiado || totals.remainingProduct <= 0;
+        fiadoButton.title = !canFiado
+            ? 'Acesso restrito'
+            : (totals.remainingProduct <= 0 ? 'Não há valor restante para fiado' : '');
+    }
 }
 
 async function confirmBalcaoClose() {
@@ -7067,21 +7485,26 @@ async function confirmBalcaoClose() {
     const tendered = parseFloat(document.getElementById('balcao-close-tendered').value) || 0;
     const applyServiceEl = document.getElementById('balcao-apply-service-charge');
     const applyServiceCharge = applyServiceEl ? applyServiceEl.checked : false;
-
-    const total = balcaoCurrentOrder ? (Number(balcaoCurrentOrder.total) || 0) : 0;
-    const paid = balcaoCurrentOrder ? (Number(balcaoCurrentOrder.partial_payment) || 0) : 0;
-    const remainingProduct = Math.max(0, roundMoney(total - paid));
+    const customValue = applyServiceCharge
+        ? parseFloat(document.getElementById('balcao-service-custom')?.value || 0) || 0
+        : 0;
     const serviceChargePct = getSettingFloat('service_charge_pct', 10);
-    const balcaoService = applyServiceCharge ? percentageMoney(remainingProduct, serviceChargePct) : 0;
-    const balcaoFinal = roundMoney(remainingProduct + balcaoService);
+    const totals = calculatePaymentTotals(
+        balcaoCurrentOrder,
+        applyServiceCharge,
+        customValue,
+        serviceChargePct
+    );
 
-    if (method === 'dinheiro' && moneyCents(tendered) < moneyCents(balcaoFinal)) {
+    if (totals.final > 0 && method === 'dinheiro' && moneyCents(tendered) < moneyCents(totals.final)) {
         errorEl.textContent = 'Valor recebido menor que o total a pagar';
         errorEl.style.display = 'block';
         return;
     }
 
     const orderId = balcaoCurrentOrder.order_id;
+    const submitBtn = document.getElementById('balcao-close-confirm');
+    if (submitBtn) submitBtn.disabled = true;
     try {
         const res = await apiFetch(API_BASE + '/comanda/fechar', {
             method: 'POST',
@@ -7089,9 +7512,10 @@ async function confirmBalcaoClose() {
                 table_id: TABLE_ID,
                 order_id: orderId,
                 apply_service_charge: applyServiceCharge,
-                payment_method: method,
-                card_machine: (method === 'cartao_credito' || method === 'cartao_debito') ? cardMachine : null,
-                amount: method === 'dinheiro' ? tendered : null,
+                service_charge_custom: applyServiceCharge && customValue > 0 ? customValue : null,
+                payment_method: totals.final > 0 ? method : null,
+                card_machine: totals.final > 0 && isCardMethod(method) ? cardMachine : null,
+                amount: totals.final > 0 && method === 'dinheiro' ? tendered : null,
                 ficha_mode: balcaoFichaMode,
                 idempotency_key: balcaoCloseRequestKey,
             }),
@@ -7110,14 +7534,20 @@ async function confirmBalcaoClose() {
             alert(receiptMsg);
         }
         balcaoCloseRequestKey = null;
-        if (balcaoReopenAfterSale) {
-            await openBalcaoOrder();
-        } else {
-            await loadBalcaoDetail();
+        try {
+            if (balcaoReopenAfterSale) {
+                await openBalcaoOrder();
+            } else {
+                await loadBalcaoDetail();
+            }
+        } catch (refreshError) {
+            console.error('Venda finalizada, mas falhou ao atualizar o balcão:', refreshError);
         }
     } catch (err) {
         errorEl.textContent = 'Erro ao finalizar venda';
         errorEl.style.display = 'block';
+    } finally {
+        if (submitBtn) submitBtn.disabled = false;
     }
 }
 
@@ -7367,6 +7797,7 @@ let dashboardEstoqueProductFilter = '';
 let dashboardEstoquePage = 1;
 const DASHBOARD_ESTOQUE_PAGE_SIZE = 20;
 let dashboardGestaoPage = 1;
+let dashboardGestaoChartYear = null;
 const DASHBOARD_GESTAO_PAGE_SIZE = 50;
 let dashboardVendasPage = 1;
 const DASHBOARD_VENDAS_PAGE_SIZE = 10;
@@ -7515,6 +7946,9 @@ async function loadDashboardData(tab) {
     if (tab === 'gestao') {
         params.push('page=' + encodeURIComponent(dashboardGestaoPage));
         params.push('page_size=' + encodeURIComponent(DASHBOARD_GESTAO_PAGE_SIZE));
+        if (dashboardGestaoChartYear) {
+            params.push('chart_year=' + encodeURIComponent(dashboardGestaoChartYear));
+        }
     }
     if (tab === 'vendas') {
         params.push('page=' + encodeURIComponent(dashboardVendasPage));
@@ -8185,6 +8619,19 @@ function renderDashboardGestao(data) {
 
     const cashPosition = data.cash_position || 0;
     const posClass = cashPosition >= 0 ? 'positive' : 'negative';
+    const selectedChartYear = Number(data.chart_year) || new Date().getFullYear();
+    dashboardGestaoChartYear = selectedChartYear;
+    const chartYears = (data.chart_years || [selectedChartYear])
+        .map(Number)
+        .filter((year, index, list) => list.indexOf(year) === index)
+        .sort((a, b) => b - a);
+    if (!chartYears.includes(selectedChartYear)) {
+        chartYears.push(selectedChartYear);
+        chartYears.sort((a, b) => b - a);
+    }
+    const chartYearOptions = chartYears.map(year => `
+        <option value="${year}" ${year === selectedChartYear ? 'selected' : ''}>${year}</option>
+    `).join('');
 
     const movements = data.movements || [];
     const rows = movements.map(m => {
@@ -8220,6 +8667,24 @@ function renderDashboardGestao(data) {
             <div class="gestao-cash-position-value">${formatCurrency(cashPosition)}</div>
         </div>
         <div class="gestao-toolbar">
+            <div class="dashboard-section-title">Faturamento x Lucro Bruto</div>
+            <div class="gestao-chart-year-filter">
+                <label class="input-label" for="gestao-chart-year">Ano</label>
+                <select id="gestao-chart-year" class="select-field" onchange="changeGestaoChartYear(this.value)">
+                    ${chartYearOptions}
+                </select>
+            </div>
+        </div>
+        <div class="dashboard-charts-grid gestao-chart-grid">
+            <div class="dashboard-chart-card wide">
+                <h4 id="gestao-chart-title">Comparativo mensal — ${selectedChartYear}</h4>
+                <div class="chart-wrapper">
+                    <canvas id="chart-gestao-monthly"></canvas>
+                    <div id="gestao-chart-empty" class="gestao-chart-empty" style="display:none;"></div>
+                </div>
+            </div>
+        </div>
+        <div class="gestao-toolbar">
             <div class="dashboard-section-title">Histórico de Entradas e Saídas</div>
             <button class="btn-primary" onclick="openGestaoMovementModal()"><i class="bi bi-plus-lg"></i> Nova Movimentação</button>
         </div>
@@ -8233,6 +8698,164 @@ function renderDashboardGestao(data) {
         </div>
         ${renderGestaoPagination(data.movements_pagination)}
     `;
+
+    renderGestaoMonthlyChart(data.by_month || [], selectedChartYear);
+}
+
+function renderGestaoMonthlyChart(byMonth, year) {
+    const canvas = document.getElementById('chart-gestao-monthly');
+    if (!canvas) return;
+
+    if (dashboardCharts.gestaoMonthly) {
+        dashboardCharts.gestaoMonthly.destroy();
+        delete dashboardCharts.gestaoMonthly;
+    }
+
+    const title = document.getElementById('gestao-chart-title');
+    if (title) title.textContent = `Comparativo mensal — ${year}`;
+
+    const emptyState = document.getElementById('gestao-chart-empty');
+    const hasData = byMonth.some(item =>
+        Number(item.total_sales) !== 0 || Number(item.gross_profit) !== 0
+    );
+    if (!hasData) {
+        canvas.style.display = 'none';
+        if (emptyState) {
+            emptyState.textContent = `Nenhum faturamento ou lucro bruto registrado em ${year}.`;
+            emptyState.style.display = 'flex';
+        }
+        return;
+    }
+
+    canvas.style.display = 'block';
+    if (emptyState) emptyState.style.display = 'none';
+
+    dashboardCharts.gestaoMonthly = new Chart(canvas, {
+        type: 'bar',
+        data: {
+            labels: byMonth.map(item => item.label),
+            datasets: [
+                {
+                    label: 'Faturamento (produto)',
+                    data: byMonth.map(item => item.total_sales || 0),
+                    backgroundColor: DASHBOARD_COLORS.primary,
+                    borderColor: DASHBOARD_COLORS.primary,
+                    borderWidth: 0,
+                    borderRadius: 6,
+                    borderSkipped: false,
+                    maxBarThickness: 34,
+                },
+                {
+                    label: 'Lucro Bruto',
+                    data: byMonth.map(item => item.gross_profit || 0),
+                    backgroundColor: DASHBOARD_COLORS.success,
+                    borderColor: DASHBOARD_COLORS.success,
+                    borderWidth: 0,
+                    borderRadius: 6,
+                    borderSkipped: false,
+                    maxBarThickness: 34,
+                },
+            ],
+        },
+        options: {
+            responsive: true,
+            maintainAspectRatio: false,
+            interaction: { mode: 'index', intersect: false },
+            plugins: {
+                legend: {
+                    position: 'top',
+                    labels: {
+                        color: DASHBOARD_COLORS.text,
+                        font: { size: 12 },
+                        boxWidth: 12,
+                        padding: 14,
+                    },
+                },
+                tooltip: {
+                    backgroundColor: 'rgba(13, 17, 23, 0.95)',
+                    titleColor: DASHBOARD_COLORS.text,
+                    bodyColor: DASHBOARD_COLORS.text,
+                    borderColor: 'rgba(255,255,255,0.1)',
+                    borderWidth: 1,
+                    padding: 10,
+                    callbacks: {
+                        label: function(context) {
+                            return (context.dataset.label || '') + ': ' + formatCurrency(context.raw || 0);
+                        },
+                        afterBody: function(items) {
+                            if (!items.length) return '';
+                            const item = byMonth[items[0].dataIndex];
+                            if (!item) return '';
+                            return 'Custo dos produtos: ' + formatCurrency(item.total_cogs || 0);
+                        },
+                    },
+                },
+            },
+            scales: {
+                x: {
+                    ticks: {
+                        color: DASHBOARD_COLORS.text,
+                        font: { size: 11 },
+                        autoSkip: true,
+                        maxRotation: 0,
+                    },
+                    grid: { display: false },
+                },
+                y: {
+                    beginAtZero: true,
+                    ticks: {
+                        color: DASHBOARD_COLORS.text,
+                        font: { size: 11 },
+                        precision: 0,
+                        callback: function(value) {
+                            return 'R$ ' + Number(value).toLocaleString('pt-BR', {
+                                maximumFractionDigits: 0,
+                            });
+                        },
+                    },
+                    grid: { color: DASHBOARD_COLORS.grid },
+                },
+            },
+        },
+    });
+}
+
+async function changeGestaoChartYear(year) {
+    const selectedYear = parseInt(year, 10);
+    if (!selectedYear) return;
+
+    const select = document.getElementById('gestao-chart-year');
+    const previousYear = dashboardGestaoChartYear;
+    if (select) select.disabled = true;
+
+    try {
+        const res = await apiFetch(
+            API_BASE + '/dashboards/gestao/monthly?year=' + encodeURIComponent(selectedYear)
+        );
+        const data = await res.json();
+        if (data.error) {
+            if (select) select.value = String(previousYear);
+            alert(data.error);
+            return;
+        }
+
+        dashboardGestaoChartYear = data.year;
+        renderGestaoMonthlyChart(data.by_month || [], data.year);
+
+        if (select) {
+            const years = (data.years || []).map(Number);
+            if (!years.includes(Number(data.year))) years.push(Number(data.year));
+            years.sort((a, b) => b - a);
+            select.innerHTML = years.map(optionYear => `
+                <option value="${optionYear}" ${optionYear === Number(data.year) ? 'selected' : ''}>${optionYear}</option>
+            `).join('');
+        }
+    } catch (err) {
+        if (select) select.value = String(previousYear);
+        alert('Erro ao carregar o gráfico');
+    } finally {
+        if (select) select.disabled = false;
+    }
 }
 
 function renderGestaoPagination(pagination) {
@@ -8355,23 +8978,168 @@ async function loadSettingsTables() {
             list.innerHTML = '<div class="setting-description">Nenhuma mesa cadastrada.</div>';
             return;
         }
-        list.innerHTML = '<div class="table-grid">' + tables.map(t => {
-            const label = t.label || ('Mesa ' + t.number);
-            if (t.active) {
-                return `
-            <div class="table-card">
-                <span class="table-number">${label}</span>
-                <button class="table-delete" onclick="deleteTable(${t.id})" title="Arquivar"><i class="bi bi-x-lg"></i></button>
-            </div>`;
-            }
+        const tableCards = tables.map(t => {
+            const label = escapeHtml(t.label || ('Mesa ' + t.number));
+            const archivedClass = t.active ? '' : ' archived';
+            const action = t.active
+                ? `<button class="table-delete" onclick="deleteTable(${t.id})" title="Arquivar"><i class="bi bi-x-lg"></i></button>`
+                : `<button class="table-restore" onclick="restoreTable(${t.id})" title="Reativar"><i class="bi bi-arrow-counterclockwise"></i></button>`;
             return `
-            <div class="table-card archived">
+            <div class="table-card is-draggable${archivedClass}" data-table-id="${t.id}">
+                <span class="table-drag-handle" title="Arrastar para reordenar" aria-label="Arrastar para reordenar">
+                    <i class="bi bi-grip-horizontal"></i>
+                </span>
                 <span class="table-number">${label}</span>
-                <button class="table-restore" onclick="restoreTable(${t.id})" title="Reativar"><i class="bi bi-arrow-counterclockwise"></i></button>
+                ${action}
             </div>`;
-        }).join('') + '</div>';
+        }).join('');
+        list.innerHTML = `
+            <p class="setting-description table-order-hint">
+                Arraste as mesas para definir a ordem exibida.
+                <span id="settings-tables-order-status" class="table-order-status" aria-live="polite"></span>
+            </p>
+            <div class="table-grid">${tableCards}</div>
+        `;
+        setupSettingsTableDrag();
     } catch (err) {
         list.innerHTML = '<div class="error-msg">Erro ao carregar mesas</div>';
+    }
+}
+
+let settingsTableOrderSaving = false;
+
+function setupSettingsTableDrag() {
+    const list = document.getElementById('settings-tables-list');
+    if (!list) return;
+    const grid = list.querySelector('.table-grid');
+    if (!grid) return;
+
+    list.onpointerdown = (event) => {
+        if (settingsTableOrderSaving) return;
+
+        const card = event.target.closest('.table-card.is-draggable');
+        if (!card) return;
+        if (event.target.closest('button')) return;
+        if (event.pointerType === 'mouse' && event.button !== 0) return;
+        if (event.pointerType !== 'mouse' && !event.target.closest('.table-drag-handle')) return;
+
+        event.preventDefault();
+
+        const pointerId = event.pointerId;
+        const startX = event.clientX;
+        const startY = event.clientY;
+        let moved = false;
+        const startOrder = Array.from(grid.querySelectorAll('.table-card.is-draggable'))
+            .map(item => item.dataset.tableId);
+
+        card.classList.add('dragging');
+        document.body.classList.add('table-dragging');
+
+        const findDropTarget = (x, y) => {
+            const elements = document.elementsFromPoint(x, y);
+            for (const element of elements) {
+                const target = element.closest && element.closest('.table-card.is-draggable');
+                if (target && target !== card) return target;
+            }
+            return null;
+        };
+
+        const onPointerMove = (moveEvent) => {
+            if (moveEvent.pointerId !== pointerId) return;
+            if (!moved) {
+                const distance = Math.hypot(moveEvent.clientX - startX, moveEvent.clientY - startY);
+                if (distance < 5) return;
+                moved = true;
+            }
+            moveEvent.preventDefault();
+
+            const target = findDropTarget(moveEvent.clientX, moveEvent.clientY);
+            if (!target) return;
+
+            const rect = target.getBoundingClientRect();
+            const insertBefore = moveEvent.clientX < rect.left + rect.width / 2;
+            const reference = insertBefore ? target : target.nextSibling;
+            if (reference === card) return;
+            grid.insertBefore(card, reference);
+        };
+
+        const cleanup = () => {
+            document.removeEventListener('pointermove', onPointerMove);
+            document.removeEventListener('pointerup', onPointerUp);
+            document.removeEventListener('pointercancel', onPointerCancel);
+            card.classList.remove('dragging');
+            document.body.classList.remove('table-dragging');
+        };
+
+        const onPointerUp = (upEvent) => {
+            if (upEvent.pointerId !== pointerId) return;
+            cleanup();
+            if (!moved) return;
+
+            const newOrder = Array.from(grid.querySelectorAll('.table-card.is-draggable'))
+                .map(item => item.dataset.tableId);
+            if (newOrder.join(',') === startOrder.join(',')) return;
+            saveSettingsTableOrder(newOrder);
+        };
+
+        const onPointerCancel = (cancelEvent) => {
+            if (cancelEvent.pointerId !== pointerId) return;
+            cleanup();
+            if (moved) loadSettingsTables();
+        };
+
+        document.addEventListener('pointermove', onPointerMove, { passive: false });
+        document.addEventListener('pointerup', onPointerUp);
+        document.addEventListener('pointercancel', onPointerCancel);
+    };
+}
+
+async function saveSettingsTableOrder(tableIds) {
+    if (settingsTableOrderSaving) return;
+
+    settingsTableOrderSaving = true;
+    const list = document.getElementById('settings-tables-list');
+    const statusEl = document.getElementById('settings-tables-order-status');
+    if (list) list.classList.add('saving-order');
+    if (statusEl) {
+        statusEl.textContent = 'Salvando...';
+        statusEl.className = 'table-order-status';
+    }
+
+    try {
+        const res = await apiFetch(API_BASE + '/mesas/ordem', {
+            method: 'PUT',
+            body: JSON.stringify({ table_ids: tableIds.map(Number) })
+        });
+        const data = await res.json();
+        if (data.error) {
+            showSettingsError(data.error);
+            await loadSettingsTables();
+            const reloadedStatus = document.getElementById('settings-tables-order-status');
+            if (reloadedStatus) {
+                reloadedStatus.textContent = data.error;
+                reloadedStatus.className = 'table-order-status error';
+            }
+            return;
+        }
+        if (statusEl) {
+            statusEl.textContent = 'Ordem salva';
+            statusEl.className = 'table-order-status success';
+            setTimeout(() => {
+                if (statusEl.isConnected) statusEl.textContent = '';
+            }, 3000);
+        }
+    } catch (err) {
+        showSettingsError('Erro ao salvar a ordem das mesas');
+        await loadSettingsTables();
+        const reloadedStatus = document.getElementById('settings-tables-order-status');
+        if (reloadedStatus) {
+            reloadedStatus.textContent = 'Erro ao salvar a ordem das mesas';
+            reloadedStatus.className = 'table-order-status error';
+        }
+    } finally {
+        settingsTableOrderSaving = false;
+        if (list) list.classList.remove('saving-order');
     }
 }
 
@@ -8557,18 +9325,18 @@ async function toggleUserActive(id, is_active) {
 }
 
 async function deleteUser(id) {
-    if (!confirm('Deseja excluir este usuário?')) return;
+    if (!confirm('Deseja ocultar este usuário? Ele sairá da lista de Usuários de Login e não poderá mais acessar o sistema. Todos os dados vinculados serão mantidos. Esta ação não pode ser desfeita pela interface.')) return;
     try {
         const res = await apiFetch(API_BASE + '/auth/users/' + id, { method: 'DELETE' });
         const data = await res.json();
-        if (data.error) {
-            showSettingsError(data.error);
+        if (data.error || data.detail) {
+            showSettingsError(data.error || data.detail || 'Erro ao ocultar usuário');
             return;
         }
         loadSettingsUsers();
-        showSettingsSuccess('Usuário excluído');
+        showSettingsSuccess('Usuário removido da lista');
     } catch (err) {
-        showSettingsError('Erro ao excluir usuário');
+        showSettingsError('Erro ao ocultar usuário');
     }
 }
 

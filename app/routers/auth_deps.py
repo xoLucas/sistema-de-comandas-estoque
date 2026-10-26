@@ -34,7 +34,7 @@ async def get_current_user(
 
     result = await db.execute(select(User).where(User.id == int(user_id)))
     user = result.scalars().first()
-    if not user:
+    if not user or user.is_hidden:
         raise HTTPException(status_code=401, detail="Usuário não encontrado")
 
     return user
@@ -116,4 +116,7 @@ async def get_current_user_optional(
         return None
 
     result = await db.execute(select(User).where(User.id == int(user_id)))
-    return result.scalars().first()
+    user = result.scalars().first()
+    if user and user.is_hidden:
+        return None
+    return user

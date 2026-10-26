@@ -124,6 +124,83 @@ class ReceiptRenderingTests(unittest.TestCase):
             self.assertIn("R$ 20,00", output)
             self.assertIn("R$ 6,74", output)
 
+    def test_counter_receipt_lists_each_partial_payment(self) -> None:
+        receipt, terminal = self._render(
+            {
+                "receipt_type": "counter_receipt",
+                "order_id": 4,
+                "table_label": "Balcão",
+                "items": [
+                    {
+                        "product_name": "Cerveja",
+                        "quantity": 2,
+                        "unit_price": 25,
+                        "subtotal": 50,
+                    }
+                ],
+                "total": 50,
+                "service_charge_pct": 10,
+                "service_charge_amount": 5,
+                "partial_payment": 40,
+                "partial_service_charge": 4,
+                "partial_payments": [
+                    {"payment_method": "pix", "amount": 30},
+                    {"payment_method": "dinheiro", "amount": 14},
+                ],
+                "final_total": 11,
+                "payment_method": "dinheiro",
+                "amount_received": 20,
+                "change_amount": 9,
+                "printed_at": "2026-09-06T12:00:00+00:00",
+            }
+        )
+
+        for output in (receipt, terminal):
+            self.assertIn("PAGAMENTOS PARCIAIS", output)
+            self.assertIn("PIX", output)
+            self.assertIn("R$ 30,00", output)
+            self.assertIn("Dinheiro", output)
+            self.assertIn("R$ 14,00", output)
+            self.assertIn("PAGO AGORA", output)
+            self.assertIn("R$ 11,00", output)
+
+    def test_fully_prepaid_counter_receipt_omits_payment_fields(self) -> None:
+        receipt, terminal = self._render(
+            {
+                "receipt_type": "counter_receipt",
+                "order_id": 5,
+                "table_label": "Balcão",
+                "items": [
+                    {
+                        "product_name": "Cerveja",
+                        "quantity": 1,
+                        "unit_price": 50,
+                        "subtotal": 50,
+                    }
+                ],
+                "total": 50,
+                "service_charge_pct": 10,
+                "service_charge_amount": 5,
+                "partial_payment": 50,
+                "partial_service_charge": 5,
+                "partial_payments": [
+                    {"payment_method": "pix", "amount": 55},
+                ],
+                "final_total": 0,
+                "payment_method": None,
+                "amount_received": None,
+                "change_amount": None,
+                "printed_at": "2026-09-06T12:00:00+00:00",
+            }
+        )
+
+        for output in (receipt, terminal):
+            self.assertIn("PAGO AGORA", output)
+            self.assertIn("R$ 0,00", output)
+            self.assertNotIn("Pagamento:", output)
+            self.assertNotIn("VALOR RECEBIDO", output)
+            self.assertNotIn("TROCO", output)
+
     def test_refunded_receipt_is_marked_not_to_charge(self) -> None:
         receipt, terminal = self._render(
             {

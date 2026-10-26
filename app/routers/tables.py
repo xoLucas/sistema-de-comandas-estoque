@@ -5,6 +5,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
 
 from app.core.database import get_db
+from app.core.websocket import manager
 from app.models.table import Table
 from app.models.order import Order
 from app.models.order_item import OrderItem
@@ -24,12 +25,20 @@ class TableCreate(BaseModel):
     name: str | None = None
 
 
+class TableOrderUpdate(BaseModel):
+    table_ids: list[int]
+
+
 @router.get("/mesas")
 async def list_tables(
     db: AsyncSession = Depends(get_db),
     user: User = Depends(get_current_user),
 ):
-    result = await db.execute(select(Table).where(Table.active == True).order_by(Table.is_balcao, Table.number))
+    result = await db.execute(
+        select(Table)
+        .where(Table.active == True)
+        .order_by(Table.is_balcao, Table.display_order, Table.number)
+    )
     tables = result.scalars().all()
 
     data = []
@@ -227,7 +236,11 @@ async def list_tables_admin(
     db: AsyncSession = Depends(get_db),
     user: User = Depends(require_role("gerente")),
 ):
-    result = await db.execute(select(Table).where(Table.is_balcao == False).order_by(Table.number))
+    result = await db.execute(
+        select(Table)
+        .where(Table.is_balcao == False)
+        .order_by(Table.display_order, Table.number)
+    )
     tables = result.scalars().all()
     return [
         {
@@ -238,9 +251,37 @@ async def list_tables_admin(
             "status": t.status,
             "is_balcao": t.is_balcao,
             "active": t.active,
+            "display_order": t.display_order,
         }
         for t in tables
     ]
+
+
+@router.put("/mesas/ordem")
+async def reorder_tables(
+    req: TableOrderUpdate,
+    db: AsyncSession = Depends(get_db),
+    user: User = Depends(require_role("gerente")),
+):
+    if not req.table_ids:
+        return {"error": "Informe a ordem das mesas"}
+
+    if len(set(req.table_ids)) != len(req.table_ids):
+        return {"error": "A ordem contém mesas duplicadas"}
+
+    result = await db.execute(select(Table).where(Table.is_balcao == False))
+    tables = {table.id: table for table in result.scalars().all()}
+    if set(req.table_ids) != set(tables):
+        return {
+            "error": "A lista de mesas está desatualizada. Recarregue e tente novamente."
+        }
+
+    for index, table_id in enumerate(req.table_ids):
+        tables[table_id].display_order = index
+
+    await db.commit()
+    await manager.broadcast({"type": "tables_reordered"})
+    return {"message": "Ordem das mesas atualizada", "table_ids": req.table_ids}
 
 
 @router.post("/mesas")
@@ -270,7 +311,18 @@ async def create_table(
         last = await db.execute(select(func.max(Table.number)))
         number = (last.scalar() or 0) + 1
 
-    table = Table(number=number, name=name, status="vazia", is_balcao=False)
+    last_order = await db.execute(
+        select(func.max(Table.display_order)).where(Table.is_balcao == False)
+    )
+    display_order = (last_order.scalar() or 0) + 1
+
+    table = Table(
+        number=number,
+        name=name,
+        status="vazia",
+        is_balcao=False,
+        display_order=display_order,
+    )
     db.add(table)
     await db.commit()
     await db.refresh(table)

@@ -2,7 +2,7 @@
 {% block content %}
 <header>
     <h1>FUNCIONÁRIOS</h1>
-    <p class="subtitle">Cadastro, login e diárias</p>
+    <p class="subtitle">Cadastro, login, diárias e pagamentos</p>
 </header>
 
 <div class="filter-bar">
@@ -100,6 +100,42 @@
         <p id="daily-payment-error" class="error-msg" style="display:none;margin-top:10px;"></p>
         <button onclick="submitDailyPayment()" class="btn-primary-full" style="margin-top:12px;">Confirmar Pagamento</button>
         <button onclick="closeDailyPaymentModal()" class="btn-secondary-full">Cancelar</button>
+    </div>
+</div>
+
+<div id="employee-dashboard-modal" class="modal" style="display:none;">
+    <div class="modal-content employee-dashboard-content">
+        <h3 id="employee-dashboard-title">Pagamentos do Funcionário</h3>
+
+        <div class="employee-summary-cards">
+            <div class="employee-summary-card">
+                <span class="employee-summary-label">Total pago no ano</span>
+                <span class="employee-summary-value" id="employee-year-total">R$ 0,00</span>
+            </div>
+            <div class="employee-summary-card">
+                <span class="employee-summary-label">Pagamentos no ano</span>
+                <span class="employee-summary-value" id="employee-year-count">0</span>
+            </div>
+        </div>
+
+        <div class="employee-dashboard-filter">
+            <label class="input-label">Ano</label>
+            <select id="employee-dashboard-year" onchange="loadEmployeeDashboard()" class="select-field"></select>
+        </div>
+
+        <p id="employee-dashboard-error" class="error-msg" style="display:none;"></p>
+
+        <div class="employee-chart-block">
+            <h4>Valor Pago por Mês</h4>
+            <div id="employee-month-chart" class="employee-chart-container"></div>
+        </div>
+
+        <div class="employee-chart-block">
+            <h4>Histórico de Pagamentos</h4>
+            <div id="employee-payment-history" class="history-list"></div>
+        </div>
+
+        <button onclick="closeEmployeeDashboardModal()" class="btn-secondary-full">Fechar</button>
     </div>
 </div>
 {% endblock %}

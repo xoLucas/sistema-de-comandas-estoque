@@ -215,6 +215,41 @@ async def _order_transfers_schema(conn: AsyncConnection) -> None:
         await conn.execute(text(statement))
 
 
+async def _table_display_order_schema(conn: AsyncConnection) -> None:
+    statements = [
+        "ALTER TABLE tables ADD COLUMN IF NOT EXISTS display_order INTEGER",
+        "UPDATE tables SET display_order = number WHERE display_order IS NULL",
+        "ALTER TABLE tables ALTER COLUMN display_order SET DEFAULT 0",
+        "ALTER TABLE tables ALTER COLUMN display_order SET NOT NULL",
+    ]
+    for statement in statements:
+        await conn.execute(text(statement))
+
+
+async def _user_hidden_schema(conn: AsyncConnection) -> None:
+    statements = [
+        "ALTER TABLE users ADD COLUMN IF NOT EXISTS is_hidden BOOLEAN NOT NULL DEFAULT FALSE",
+        "ALTER TABLE users ADD COLUMN IF NOT EXISTS hidden_at TIMESTAMPTZ",
+    ]
+    for statement in statements:
+        await conn.execute(text(statement))
+
+
+async def _product_pack_active_cascade(conn: AsyncConnection) -> None:
+    await conn.execute(
+        text(
+            """
+            UPDATE products AS pack
+            SET active = FALSE, updated_at = NOW()
+            FROM products AS unit
+            WHERE pack.pack_unit_product_id = unit.id
+              AND unit.active = FALSE
+              AND pack.active = TRUE
+            """
+        )
+    )
+
+
 MIGRATIONS: tuple[Migration, ...] = (
     ("20260905_01_financial_integrity_schema", _financial_integrity_schema),
     ("20260906_03_refund_service_recognition", _refund_service_recognition_schema),
@@ -225,6 +260,9 @@ MIGRATIONS: tuple[Migration, ...] = (
     ("20260908_01_payment_credited_waiter", _payment_credited_waiter_schema),
     ("20260914_01_order_transfers", _order_transfers_schema),
     ("20260920_01_daily_payment_cash_position", _daily_payment_cash_position_schema),
+    ("20261026_01_table_display_order", _table_display_order_schema),
+    ("20261026_02_user_hidden", _user_hidden_schema),
+    ("20261026_03_product_pack_active_cascade", _product_pack_active_cascade),
 )
 
 

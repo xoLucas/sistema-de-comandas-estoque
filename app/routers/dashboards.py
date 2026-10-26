@@ -14,6 +14,7 @@ from app.core.timezone import (
     as_local,
     format_local_date,
     local_date,
+    local_day_to_utc_range,
     parse_local_date_range,
     today_local,
 )
@@ -53,6 +54,11 @@ from app.services.stock_service import (
 from app.services.consignment_service import fetch_consignment_payments
 from app.services.money_service import ZERO, as_float, money
 from app.services.payment_service import display_credit_name
+from app.services.refund_reporting_service import (
+    refund_from_cancelled_consignment,
+    refund_reverses_product_metrics,
+    refund_reverses_product_metrics_clause,
+)
 
 router = APIRouter(prefix="/api/dashboards", tags=["dashboards"])
 
@@ -76,6 +82,115 @@ def _parse_dates(
     default_days: int = 7,
 ) -> tuple[datetime, datetime, date, date]:
     return parse_local_date_range(start_date, end_date, default_days=default_days)
+
+
+MONTH_LABELS = {
+    1: "Jan",
+    2: "Fev",
+    3: "Mar",
+    4: "Abr",
+    5: "Mai",
+    6: "Jun",
+    7: "Jul",
+    8: "Ago",
+    9: "Set",
+    10: "Out",
+    11: "Nov",
+    12: "Dez",
+}
+
+
+def _months_for_year(year: int) -> list[tuple[int, int]]:
+    """Return all local months of a calendar year, oldest first."""
+    return [(year, month) for month in range(1, 13)]
+
+
+def _month_utc_bounds(year: int, month: int) -> tuple[datetime, datetime]:
+    """Return the UTC range covering a full local calendar month."""
+    first_day = date(year, month, 1)
+    next_first_day = (
+        date(year + 1, 1, 1) if month == 12 else date(year, month + 1, 1)
+    )
+    last_day = next_first_day - timedelta(days=1)
+    start_utc, _ = local_day_to_utc_range(first_day)
+    _, end_utc = local_day_to_utc_range(last_day)
+    return start_utc, end_utc
+
+
+async def _monthly_sales_profit_series(
+    year: int,
+    db: AsyncSession,
+) -> list[dict[str, Any]]:
+    """Build the monthly sales and gross profit series for a calendar year.
+
+    Reuses ``compute_period_profit`` so the dashboard series follows exactly the
+    same financial rules as the period cards and reports.
+    """
+    series: list[dict[str, Any]] = []
+    for item_year, month in _months_for_year(year):
+        start_utc, end_utc = _month_utc_bounds(item_year, month)
+        profit = await compute_period_profit(start_utc, end_utc, db)
+        series.append(
+            {
+                "month": f"{item_year:04d}-{month:02d}",
+                "label": MONTH_LABELS[month],
+                "total_sales": profit["total_sales"],
+                "total_cogs": profit["total_cogs"],
+                "gross_profit": profit["gross_profit"],
+            }
+        )
+    return series
+
+
+async def _available_gestao_years(db: AsyncSession) -> set[int]:
+    """Return local years with financial activity relevant to the chart."""
+    order_year = extract(
+        "year", func.timezone("America/Sao_Paulo", Order.closed_at)
+    )
+    consignment_payment_year = extract(
+        "year", func.timezone("America/Sao_Paulo", ConsignmentPayment.created_at)
+    )
+    consignment_year = extract(
+        "year", func.timezone("America/Sao_Paulo", ConsignmentOrder.created_at)
+    )
+    refund_year = extract(
+        "year", func.timezone("America/Sao_Paulo", PaymentRefund.created_at)
+    )
+
+    queries = [
+        select(order_year)
+        .where(
+            Order.status == "finalizada",
+            Order.is_estorno == False,
+            Order.closed_at.is_not(None),
+        )
+        .group_by(order_year),
+        select(consignment_payment_year).group_by(consignment_payment_year),
+        select(consignment_year)
+        .where(ConsignmentOrder.status != "cancelado")
+        .group_by(consignment_year),
+        select(refund_year).group_by(refund_year),
+    ]
+
+    years: set[int] = set()
+    for query in queries:
+        result = await db.execute(query)
+        years.update(
+            int(value) for value in result.scalars().all() if value is not None
+        )
+    return years
+
+
+async def _gestao_monthly_payload(year: int, db: AsyncSession) -> dict[str, Any]:
+    """Return the year selector data and the monthly chart series."""
+    available_years = await _available_gestao_years(db)
+    available_years.add(year)
+    available_years.add(today_local().year)
+    return {
+        "year": year,
+        "years": sorted(available_years, reverse=True),
+        "by_month": await _monthly_sales_profit_series(year, db),
+    }
 
 
 def _csv_response(filename: str, headers: list[str], rows: list[list[Any]]) -> StreamingResponse:
@@ -206,6 +321,7 @@ async def dashboard_geral(
         .options(
             selectinload(PaymentRefund.items).selectinload(PaymentRefundItem.product),
             selectinload(PaymentRefund.order),
+            selectinload(PaymentRefund.consignment_order),
         )
     )
     refunds = refunds_result.scalars().all()
@@ -398,11 +514,7 @@ async def dashboard_geral(
         .where(
             ConsignmentOrder.created_at >= start_dt,
             ConsignmentOrder.created_at <= end_dt,
-            or_(
-                ConsignmentOrder.status != "cancelado",
-                ConsignmentOrder.source_order.has(Order.is_estorno == True),
-                ConsignmentOrder.refunds.any(),
-            ),
+            ConsignmentOrder.status != "cancelado",
         )
         .options(
             selectinload(ConsignmentOrder.items).selectinload(
@@ -421,7 +533,7 @@ async def dashboard_geral(
             entry["total"] += float(item.unit_price or 0) * item.quantity
 
     for refund in refunds:
-        if not refund.sale_was_recognized or _refund_from_estornada_order(refund):
+        if not refund_reverses_product_metrics(refund):
             continue
         for item in refund.items:
             product = item.product
@@ -573,11 +685,7 @@ async def dashboard_vendas(
         .where(
             ConsignmentOrder.created_at >= start_dt,
             ConsignmentOrder.created_at <= end_dt,
-            or_(
-                ConsignmentOrder.status != "cancelado",
-                ConsignmentOrder.source_order.has(Order.is_estorno == True),
-                ConsignmentOrder.refunds.any(),
-            ),
+            ConsignmentOrder.status != "cancelado",
         )
         .options(
             selectinload(ConsignmentOrder.items).selectinload(
@@ -860,7 +968,7 @@ async def dashboard_vendas(
             entry["total"] += float(item.unit_price or 0) * item.quantity
 
     for refund in refunds:
-        if not refund.sale_was_recognized or _refund_from_estornada_order(refund):
+        if not refund_reverses_product_metrics(refund):
             continue
         for item in refund.items:
             product = item.product
@@ -916,7 +1024,7 @@ async def dashboard_vendas(
             + as_float(consignment.product_total)
         )
     for refund in refunds:
-        if not refund.sale_was_recognized:
+        if not refund.sale_was_recognized or refund_from_cancelled_consignment(refund):
             continue
         waiter_name = display_credit_name(refund.credited_waiter_name)
         reversed_sale_product = as_float(
@@ -1162,11 +1270,7 @@ async def dashboard_clientes(
             func.count(ConsignmentOrder.id),
         )
         .where(
-            or_(
-                ConsignmentOrder.status != "cancelado",
-                ConsignmentOrder.source_order.has(Order.is_estorno == True),
-                ConsignmentOrder.refunds.any(),
-            )
+            ConsignmentOrder.status != "cancelado",
         )
         .group_by(ConsignmentOrder.customer_id)
     )
@@ -1190,7 +1294,7 @@ async def dashboard_clientes(
             ConsignmentOrder.id == PaymentRefund.consignment_order_id,
         )
         .where(refund_customer_id.isnot(None))
-        .where(PaymentRefund.sale_was_recognized == True)
+        .where(refund_reverses_product_metrics_clause())
         .group_by(refund_customer_id)
     )
     refunded_customer_totals = {
@@ -1277,11 +1381,7 @@ async def dashboard_funcionarios(
         .where(
             ConsignmentOrder.created_at >= start_dt,
             ConsignmentOrder.created_at <= end_dt,
-            or_(
-                ConsignmentOrder.status != "cancelado",
-                ConsignmentOrder.source_order.has(Order.is_estorno == True),
-                ConsignmentOrder.refunds.any(),
-            ),
+            ConsignmentOrder.status != "cancelado",
         )
         .options(
             selectinload(ConsignmentOrder.waiter),
@@ -1337,7 +1437,7 @@ async def dashboard_funcionarios(
         entry["total"] += as_float(consignment.product_total)
         entry["orders"] += 1
     for refund in refunds:
-        if not refund.sale_was_recognized:
+        if not refund.sale_was_recognized or refund_from_cancelled_consignment(refund):
             continue
         waiter_name = display_credit_name(refund.credited_waiter_name)
         entry = consignment_waiter_totals.setdefault(
@@ -1392,10 +1492,26 @@ async def dashboard_funcionarios(
     }
 
 
+@router.get("/gestao/monthly")
+async def dashboard_gestao_monthly(
+    year: int | None = Query(None),
+    db: AsyncSession = Depends(get_db),
+    user: User = Depends(get_current_user),
+):
+    if not _require_manager(user):
+        return {"error": "Acesso restrito ao gerente"}
+
+    if year is not None and not 1900 <= year <= 2100:
+        return {"error": "Ano inválido"}
+
+    return await _gestao_monthly_payload(year or today_local().year, db)
+
+
 @router.get("/gestao")
 async def dashboard_gestao(
     start_date: str | None = Query(None),
     end_date: str | None = Query(None),
+    chart_year: int | None = Query(None),
     page: int = Query(1, ge=1),
     page_size: int = Query(50, ge=1, le=100),
     format: str = Query("json"),
@@ -1404,6 +1520,9 @@ async def dashboard_gestao(
 ):
     if not _require_manager(user):
         return {"error": "Acesso restrito ao gerente"}
+
+    if chart_year is not None and not 1900 <= chart_year <= 2100:
+        return {"error": "Ano inválido"}
 
     start_dt, end_dt, start_local, end_local = _parse_dates(start_date, end_date, default_days=7)
     profit = await compute_period_profit(start_dt, end_dt, db)
@@ -1454,6 +1573,11 @@ async def dashboard_gestao(
         ]
         return _csv_response("dashboard_gestao.csv", headers, rows)
 
+    monthly_payload = await _gestao_monthly_payload(
+        chart_year or today_local().year,
+        db,
+    )
+
     return {
         "period": {"start": start_local.isoformat(), "end": end_local.isoformat()},
         "net_profit": profit["net_profit"],
@@ -1465,6 +1589,9 @@ async def dashboard_gestao(
         "total_card_fees": profit["total_card_fees"],
         "total_expenses": profit["total_expenses"],
         "cash_position": cash_position,
+        "chart_year": monthly_payload["year"],
+        "chart_years": monthly_payload["years"],
+        "by_month": monthly_payload["by_month"],
         "movements": movements_payload,
         "movements_pagination": {
             "page": page,

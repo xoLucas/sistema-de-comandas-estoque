@@ -559,11 +559,20 @@ def build_order_receipt(
         if paid_product > 0 or paid_service > 0:
             write_total("TOTAL DA COMANDA", gross_total)
             write_total("PAGO ANTES", money(paid_product + paid_service))
+            partial_payments = order_data.get("partial_payments") or []
+            if partial_payments:
+                write_line("PAGAMENTOS PARCIAIS", bold=True)
+                for partial in partial_payments:
+                    partial_method = partial.get("payment_method") or "nao_informado"
+                    write_total(
+                        f"  {payment_labels.get(partial_method, partial_method)}",
+                        partial.get("amount", 0),
+                    )
             separator("=")
-            write_total("PAGO AGORA", paid_now, bold=True)
+            write_total("PAGO NO FECHAMENTO", paid_now, bold=True)
         else:
             write_total("TOTAL PAGO", paid_now, bold=True)
-        if payment_method:
+        if payment_method and paid_now > 0:
             write_line(
                 f"Pagamento: {payment_labels.get(payment_method, payment_method)}"
             )

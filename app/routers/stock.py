@@ -32,6 +32,27 @@ def _build_stock_broadcast_info(product: Product) -> tuple[int, int, str]:
         return product.id, pack_stock_for_product(product), stock_status(product)
     return product.id, product.stock, stock_status(product)
 
+
+PACK_UNIT_INACTIVE_ERROR = (
+    "Produto unitário vinculado está inativo. "
+    "Reative o produto unitário antes de ativar o engradado."
+)
+
+
+async def _deactivate_linked_packs(db: AsyncSession, unit: Product) -> list[Product]:
+    """Deactivate every active pack linked to a unit product."""
+    result = await db.execute(
+        select(Product).where(
+            Product.pack_unit_product_id == unit.id,
+            Product.active == True,
+        )
+    )
+    linked_packs = list(result.scalars().all())
+    for linked_pack in linked_packs:
+        linked_pack.active = False
+    return linked_packs
+
+
 router = APIRouter(prefix="/api/estoque", tags=["estoque"])
 
 
@@ -317,7 +338,28 @@ async def get_product(
     product = result.scalars().first()
     if not product:
         return {"error": "Produto não encontrado"}
-    return _product_to_dict(product, user, include_suppliers=True)
+
+    data = _product_to_dict(product, user, include_suppliers=True)
+    if not is_pack(product):
+        linked_result = await db.execute(
+            select(Product)
+            .where(Product.pack_unit_product_id == product.id)
+            .order_by(Product.name)
+        )
+        data["linked_packs"] = [
+            {
+                "id": linked.id,
+                "name": linked.name,
+                "active": linked.active,
+                "stock": (
+                    product.stock // linked.pack_size
+                    if linked.pack_size and linked.pack_size > 0
+                    else 0
+                ),
+            }
+            for linked in linked_result.scalars().all()
+        ]
+    return data
 
 
 @router.post("")
@@ -345,6 +387,8 @@ async def create_product(
             return {"error": "Não é permitido vincular um engradado a outro engradado"}
         if req.pack_size < 2:
             return {"error": "Engradado deve conter pelo menos 2 unidades"}
+        if req.active and not unit_product.active:
+            return {"error": PACK_UNIT_INACTIVE_ERROR}
 
     product_printer = req.printer
     if product_printer is None:
@@ -477,12 +521,25 @@ async def update_product(
             )
         }
 
-    if is_pack(product) and req.cost is None:
-        unit = await db.scalar(
+    linked_unit = None
+    if is_pack(product):
+        linked_unit = await db.scalar(
             select(Product).where(Product.id == product.pack_unit_product_id)
         )
-        if unit and unit.cost and unit.cost > ZERO:
-            product.cost = cost(unit.cost * (product.pack_size or 1))
+        if product.active:
+            if not linked_unit:
+                await db.rollback()
+                return {"error": "Produto unitário do engradado não encontrado"}
+            if not linked_unit.active:
+                await db.rollback()
+                return {"error": PACK_UNIT_INACTIVE_ERROR}
+        if (
+            req.cost is None
+            and linked_unit
+            and linked_unit.cost
+            and linked_unit.cost > ZERO
+        ):
+            product.cost = cost(linked_unit.cost * (product.pack_size or 1))
 
     if not is_pack(product) and cost(product.cost or ZERO) != previous_cost:
         linked_packs = await db.execute(
@@ -491,6 +548,10 @@ async def update_product(
         for linked_pack in linked_packs.scalars().all():
             if linked_pack.pack_size and linked_pack.pack_size >= 2:
                 linked_pack.cost = cost((product.cost or ZERO) * linked_pack.pack_size)
+
+    deactivated_packs: list[Product] = []
+    if not is_pack(product) and not product.active:
+        deactivated_packs = await _deactivate_linked_packs(db, product)
 
     stock_changed = False
     if req.stock is not None and not is_pack(product) and req.stock != product.stock:
@@ -514,7 +575,13 @@ async def update_product(
         )
     )
     product = result.scalars().first()
-    return _product_to_dict(product, user, include_suppliers=True)
+    response = _product_to_dict(product, user, include_suppliers=True)
+    if deactivated_packs:
+        response["deactivated_packs"] = [
+            {"id": linked_pack.id, "name": linked_pack.name}
+            for linked_pack in deactivated_packs
+        ]
+    return response
 
 
 @router.post("/{product_id}/movimentacao")

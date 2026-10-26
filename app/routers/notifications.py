@@ -216,6 +216,7 @@ async def _rebuild_printer_data(notification, printer_width: int, db) -> bytes |
             "partial_service_charge": float(
                 details.get("partial_service_charge", 0)
             ),
+            "partial_payments": details.get("partial_payments", []),
             "final_total": float(details.get("final_total", 0)),
             "payment_method": details.get("payment_method", ""),
         }

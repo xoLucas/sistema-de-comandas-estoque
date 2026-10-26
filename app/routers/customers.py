@@ -21,6 +21,9 @@ from app.core.timezone import as_local
 from app.routers.auth_deps import get_current_user, require_role
 from app.routers.financial import serialize_order_sale
 from app.services.money_service import ZERO, as_float, money
+from app.services.refund_reporting_service import (
+    refund_not_from_cancelled_consignment_clause,
+)
 from app.validators.pydantic_mixins import CustomerValidationMixin
 
 router = APIRouter(prefix="/api", tags=["customers"])
@@ -256,11 +259,7 @@ async def customer_summary(
             func.max(ConsignmentOrder.created_at),
         ).where(
             ConsignmentOrder.customer_id == customer_id,
-            or_(
-                ConsignmentOrder.status != "cancelado",
-                ConsignmentOrder.source_order.has(Order.is_estorno == True),
-                ConsignmentOrder.refunds.any(),
-            ),
+            ConsignmentOrder.status != "cancelado",
         )
     )
     consignment_total, consignment_count, last_consignment = consignment_result.one()
@@ -280,6 +279,7 @@ async def customer_summary(
         .where(
             refund_customer_id == customer_id,
             PaymentRefund.sale_was_recognized == True,
+            refund_not_from_cancelled_consignment_clause(),
         )
     )
     paid_consignment_product = await db.scalar(
@@ -346,11 +346,7 @@ async def customer_dashboard(
                 func.coalesce(func.max(extract("year", func.timezone("America/Sao_Paulo", ConsignmentOrder.created_at))), 0)
             ).where(
                 ConsignmentOrder.customer_id == customer_id,
-                or_(
-                    ConsignmentOrder.status != "cancelado",
-                    ConsignmentOrder.source_order.has(Order.is_estorno == True),
-                    ConsignmentOrder.refunds.any(),
-                ),
+                ConsignmentOrder.status != "cancelado",
             )
         )
         consignment_year_value = consignment_year_result.scalar_one()
@@ -380,6 +376,7 @@ async def customer_dashboard(
             .where(
                 refund_customer_id == customer_id,
                 PaymentRefund.sale_was_recognized == True,
+                refund_not_from_cancelled_consignment_clause(),
             )
         )
         year = int(
@@ -407,11 +404,7 @@ async def customer_dashboard(
         select(ConsignmentOrder)
         .where(
             ConsignmentOrder.customer_id == customer_id,
-            or_(
-                ConsignmentOrder.status != "cancelado",
-                ConsignmentOrder.source_order.has(Order.is_estorno == True),
-                ConsignmentOrder.refunds.any(),
-            ),
+            ConsignmentOrder.status != "cancelado",
             extract("year", func.timezone("America/Sao_Paulo", ConsignmentOrder.created_at)) == year,
         )
         .options(selectinload(ConsignmentOrder.items))
@@ -433,6 +426,7 @@ async def customer_dashboard(
         .where(
             refund_customer_id == customer_id,
             PaymentRefund.sale_was_recognized == True,
+            refund_not_from_cancelled_consignment_clause(),
             extract(
                 "year", func.timezone("America/Sao_Paulo", PaymentRefund.created_at)
             )
@@ -649,11 +643,7 @@ async def customer_item_ranking(
         .join(ConsignmentOrder, ConsignmentOrder.id == ConsignmentOrderItem.consignment_order_id)
         .where(
             ConsignmentOrder.customer_id == customer_id,
-            or_(
-                ConsignmentOrder.status != "cancelado",
-                ConsignmentOrder.source_order.has(Order.is_estorno == True),
-                ConsignmentOrder.refunds.any(),
-            ),
+            ConsignmentOrder.status != "cancelado",
         )
         .group_by(Product.name)
         .order_by(
@@ -693,6 +683,7 @@ async def customer_item_ranking(
         .where(
             refund_customer_id == customer_id,
             PaymentRefund.sale_was_recognized == True,
+            refund_not_from_cancelled_consignment_clause(),
         )
         .group_by(Product.name)
     )

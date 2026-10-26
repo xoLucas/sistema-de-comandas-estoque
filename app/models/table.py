@@ -14,6 +14,7 @@ class Table(Base):
     status: Mapped[str] = mapped_column(String(20), default="vazia", nullable=False)
     is_balcao: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
     active: Mapped[bool] = mapped_column(Boolean, default=True, nullable=False)
+    display_order: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), server_default=func.now()
     )

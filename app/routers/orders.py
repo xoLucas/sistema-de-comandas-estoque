@@ -24,7 +24,7 @@ from app.models.user import User
 from app.models.customer import Customer
 from app.models.employee import Employee
 from app.models.cash_register_session import CashRegisterSession
-from app.models.payment import OrderPayment, OrderPaymentAllocation
+from app.models.payment import OrderPayment, OrderPaymentAllocation, PaymentRefund
 from app.routers.auth_deps import get_current_user
 from app.services.promotion_service import get_discounted_price
 from app.services.settings_service import get_setting_as_float, get_setting
@@ -948,11 +948,13 @@ async def partial_payment(
         req.table_id,
         req.order_id,
         for_update=True,
-        options=[selectinload(Order.items)],
+        options=[selectinload(Order.items), selectinload(Order.table)],
     )
 
     if not order:
         return {"error": "Nenhuma comanda aberta para esta mesa"}
+
+    is_counter_order = bool(order.table and order.table.is_balcao)
 
     if req.idempotency_key:
         existing_payment = await db.scalar(
@@ -1022,7 +1024,7 @@ async def partial_payment(
             return {"error": "O total enviado não corresponde aos itens selecionados"}
     elif req.apply_service_charge and custom is not None and custom > ZERO:
         if money(custom) >= request_amount:
-            return {"error": "A gorjeta personalizada não pode ser maior ou igual ao valor a abater"}
+            return {"error": "A gorjeta personalizada deve ser menor que o total a pagar"}
         product_portion = money(request_amount - money(custom))
         service_portion = money(custom)
     elif req.apply_service_charge:
@@ -1051,12 +1053,16 @@ async def partial_payment(
             payment_method=method,
             card_machine=req.card_machine,
             idempotency_key=req.idempotency_key,
-            credited_waiter_name=resolve_credited_waiter_name(
-                user,
-                order_open=True,
-                closer_role=None,
-                chosen_waiter_name=None,
-                opener_name=None,
+            credited_waiter_name=(
+                user.name
+                if is_counter_order
+                else resolve_credited_waiter_name(
+                    user,
+                    order_open=True,
+                    closer_role=None,
+                    chosen_waiter_name=None,
+                    opener_name=None,
+                )
             ),
         )
     except ValueError as exc:
@@ -1216,6 +1222,7 @@ async def close_order(
 
     table_result = await db.execute(select(Table).where(Table.id == req.table_id))
     table = table_result.scalars().first()
+    is_counter_order = bool(table and table.is_balcao)
 
     service_charge_pct = rate(
         await get_setting_as_float(db, "service_charge_pct", 10.0)
@@ -1252,7 +1259,7 @@ async def close_order(
         return {"error": "Forma de pagamento inválida"}
 
     tendered: Decimal | None = None
-    if close_method == "dinheiro":
+    if close_method == "dinheiro" and final_total > ZERO:
         if req.amount is None:
             return {"error": "Informe o valor pago"}
         tendered = money(req.amount)
@@ -1273,6 +1280,7 @@ async def close_order(
                 payment_method=close_method,
                 card_machine=req.card_machine,
                 idempotency_key=req.idempotency_key,
+                credited_waiter_name=user.name if is_counter_order else None,
             )
         except ValueError as exc:
             return {"error": str(exc)}
@@ -1301,7 +1309,7 @@ async def close_order(
     order.service_charge_amount = money(paid_service + remaining_service)
 
     chosen_employee = None
-    if req.waiter_id is not None and user.role == "gerente":
+    if not is_counter_order and req.waiter_id is not None and user.role == "gerente":
         employee_result = await db.execute(select(Employee).where(Employee.id == req.waiter_id))
         chosen_employee = employee_result.scalars().first()
         if not chosen_employee:
@@ -1309,7 +1317,8 @@ async def close_order(
         order.closed_waiter_id = chosen_employee.id
 
     # Resolve deferred credits (manager-executed partials and the final payment)
-    # now that the order is finalized and the closer/choice is known.
+    # now that the order is finalized and the closer/choice is known. Counter
+    # payments are always credited to the user who registered each payment.
     closer_role = user.role
     chosen_waiter_name = chosen_employee.name if chosen_employee else None
     opener_name = order.waiter.name if order.waiter else None
@@ -1319,7 +1328,11 @@ async def close_order(
         .options(selectinload(OrderPayment.user))
     )
     for payment in payments_result.scalars().all():
-        if payment.credited_waiter_name is None:
+        if is_counter_order:
+            payment.credited_waiter_name = (
+                payment.user.name if payment.user else user.name
+            )
+        elif payment.credited_waiter_name is None:
             payment.credited_waiter_name = resolve_credited_waiter_name(
                 payment.user,
                 order_open=False,
@@ -1338,24 +1351,26 @@ async def close_order(
     for product_id, stock, status in stock_broadcast_infos:
         await broadcast_stock_update(product_id, stock, status)
 
-    if table.is_balcao:
+    if is_counter_order:
         receipt_result = None
         try:
             if req.ficha_mode:
                 receipt_result = await _print_ficha_tickets(db, order)
             else:
-                amount_received = tendered if tendered is not None else final_total
+                amount_received = (
+                    tendered if tendered is not None and final_total > ZERO else None
+                )
                 change_amount = (
                     money(tendered - final_total)
-                    if tendered is not None
-                    else ZERO
+                    if tendered is not None and final_total > ZERO
+                    else None
                 )
                 receipt_result = await _print_order_receipt(
                     db,
                     order,
                     user,
                     PrintReceiptRequest(
-                        payment_method=req.payment_method,
+                        payment_method=req.payment_method if final_total > ZERO else None,
                         amount_received=amount_received,
                         change_amount=change_amount,
                     ),
@@ -1384,7 +1399,7 @@ async def close_order(
         "customer_id": order.customer_id,
         "customer_name": order.customer_name,
     }
-    if table.is_balcao:
+    if is_counter_order:
         response["receipt_result"] = receipt_result
     return response
 
@@ -1711,6 +1726,48 @@ def _confirmed_receipt_items(order: Order) -> list[dict]:
     ]
 
 
+async def _receipt_partial_payments(db: AsyncSession, order_id: int) -> list[dict]:
+    """Return net partial payments grouped by their original method."""
+    payments_result = await db.execute(
+        select(OrderPayment)
+        .where(
+            OrderPayment.order_id == order_id,
+            OrderPayment.payment_type == "partial",
+        )
+        .order_by(OrderPayment.created_at, OrderPayment.id)
+    )
+    refund_result = await db.execute(
+        select(
+            PaymentRefund.payment_id,
+            func.coalesce(func.sum(PaymentRefund.gross_amount), 0),
+        )
+        .where(
+            PaymentRefund.order_id == order_id,
+            PaymentRefund.payment_id.is_not(None),
+        )
+        .group_by(PaymentRefund.payment_id)
+    )
+    refunded_by_payment = {
+        payment_id: money(amount) for payment_id, amount in refund_result.all()
+    }
+
+    lines: list[dict] = []
+    for payment in payments_result.scalars().all():
+        net_amount = money(
+            money(payment.gross_amount)
+            - refunded_by_payment.get(payment.id, ZERO)
+        )
+        if net_amount <= ZERO:
+            continue
+        lines.append(
+            {
+                "payment_method": payment.payment_method,
+                "amount": as_float(net_amount),
+            }
+        )
+    return lines
+
+
 async def _print_order_receipt(
     db: AsyncSession,
     order: Order,
@@ -1791,6 +1848,16 @@ async def _print_order_receipt(
         amount_with_service = final_total
         receipt_type = "counter_receipt"
 
+    partial_payments: list[dict] = []
+    if is_counter_receipt and not status_text:
+        partial_payments = await _receipt_partial_payments(db, order.id)
+
+    receipt_payment_method = (
+        req.payment_method if req.payment_method is not None else order.payment_method
+    )
+    if receipt_type == "counter_receipt" and final_total == ZERO:
+        receipt_payment_method = None
+
     order_data = {
         "order_id": order.id,
         "receipt_type": receipt_type,
@@ -1812,15 +1879,12 @@ async def _print_order_receipt(
         "service_charge_amount": as_float(service_charge_amount),
         "partial_payment": as_float(paid_product),
         "partial_service_charge": as_float(paid_service),
+        "partial_payments": partial_payments,
         "final_total": as_float(final_total),
         "amount_without_service": as_float(amount_without_service),
         "optional_service_amount": as_float(optional_service_amount),
         "amount_with_service": as_float(amount_with_service),
-        "payment_method": (
-            req.payment_method
-            if req.payment_method is not None
-            else order.payment_method
-        ),
+        "payment_method": receipt_payment_method,
         "amount_received": (
             as_float(req.amount_received)
             if req.amount_received is not None

@@ -2852,7 +2852,7 @@ async function loadStock() {
     const status = document.getElementById('filter-status')?.value || '';
     const search = document.getElementById('filter-search')?.value || '';
     const sort = document.getElementById('sort-by')?.value || 'name';
-    const showInactive = document.getElementById('filter-show-inactive')?.checked || false;
+    const inactiveOnly = document.getElementById('filter-inactive-only')?.checked || false;
     try {
         if (categoriesCache.length === 0) {
             await loadCategories();
@@ -2863,7 +2863,7 @@ async function loadStock() {
         if (category) params.set('category', category);
         if (status) params.set('status', status);
         if (search) params.set('search', search);
-        if (showInactive) params.set('show_inactive', 'true');
+        if (inactiveOnly) params.set('inactive_only', 'true');
         params.set('sort', sort);
         const res = await apiFetch(API_BASE + '/estoque?' + params.toString());
         const data = await res.json();

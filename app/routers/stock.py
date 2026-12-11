@@ -279,7 +279,7 @@ async def list_stock(
     status: str | None = Query(None),
     search: str | None = Query(None),
     sort: str = Query("name"),
-    show_inactive: bool = Query(False),
+    inactive_only: bool = Query(False),
     db: AsyncSession = Depends(get_db),
     user: User = Depends(get_current_user),
 ):
@@ -289,7 +289,9 @@ async def list_stock(
         query = query.where(Product.category == category)
     if search:
         query = query.where(Product.name.ilike(f"%{search}%"))
-    if not show_inactive:
+    if inactive_only:
+        query = query.where(Product.active == False)
+    else:
         query = query.where(Product.active == True)
 
     result = await db.execute(query)

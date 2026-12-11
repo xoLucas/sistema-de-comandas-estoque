@@ -483,7 +483,6 @@ def build_order_receipt(
         b.image(logo)
         preview_lines.append("[LOGO]")
 
-    write_line(store_info.get("name", "LADS"), align="center", bold=True)
     separator()
     write_line("NOTA NAO FISCAL", bold=True)
     if receipt_type == "table_quote" and not status_text:
@@ -605,9 +604,6 @@ def build_ficha_ticket(
         b.image(logo)
 
     b.align_center()
-    b.bold_on()
-    b.line(store_name)
-    b.bold_off()
 
     now = datetime.now(ZoneInfo("America/Sao_Paulo"))
     b.line(now.strftime("%d/%m/%Y %H:%M"))

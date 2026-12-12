@@ -23,12 +23,21 @@ com 4 casas. O arredondamento canônico é `ROUND_HALF_UP`, centralizado em
 | Preço de venda a partir de custo + margem sobre venda: `selling_price = cost / (1 − margin_pct/100)` | `app/services/pricing_service.py` → `calculate_selling_price()` |
 | Margem a partir de custo + preço: `margin_pct = ((selling_price − cost) / selling_price) × 100` | `app/services/pricing_service.py` → `calculate_margin_pct()` |
 | Preço promocional: `discounted_price = price × (1 − best_discount/100)`, com `best_discount = max(discount_pct)` entre as promoções ativas do produto | `app/services/promotion_service.py` → `calculate_discounted_price()` / `get_discounted_price()` |
+| **Snapshot de preço por linha:** `OrderItem.unit_price` recebe o preço vigente na inclusão e nunca é reprecificado. O "+" de uma linha de mesa só acrescenta quantidade se o preço da linha for igual ao preço vigente; se mudou, a API recusa e exige novo pedido. No balcão, se o preço mudou, o "+" cria uma nova linha na mesma comanda com o preço vigente | `app/routers/orders.py` → `add_order_item` / `_price_changed_response`; `app/routers/tables.py` → `get_table_detail` (`current_unit_price` / `price_changed`); `static/app.js` → `renderPedidos` / `addItemToRound` / `changeBalcaoQty` |
 | Campo `discounted_price` do payload de produtos | `app/routers/products.py` |
 
-**Onde `get_discounted_price()` é consumido (todas as incidências):**
+**Onde o preço vigente/promocional é consultado (todas as incidências):**
 - `app/routers/orders.py` — `create_pedido`, `add_order_item`, `add_pending_order_item`
 - `app/routers/consignments.py` — `_consume_stock_for_items` (criação de consignado/atacado)
 - `app/routers/products.py` — listagem de produtos
+- `app/routers/tables.py` — `get_table_detail` (preço vigente por item via `get_active_promotion_map()` + `calculate_discounted_price()`)
+
+> **Preço promocional e "+" na comanda:** o preço é um snapshot por linha no
+> `OrderItem.unit_price`. Se a promoção expirar, for alterada, ou uma nova promoção
+> começar, o "+" da linha antiga é recusado na mesa; o garçom deve lançar um novo
+> pedido com o preço vigente. No balcão, o "+" cria uma linha separada na mesma
+> comanda com o preço vigente. Remover ("-") a linha antiga continua permitido e usa
+> o preço congelado. O pedido pendente mantém o preço do momento da reserva.
 
 ---
 

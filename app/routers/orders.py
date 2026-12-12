@@ -279,6 +279,62 @@ async def _get_promotional_price(product: Product, db: AsyncSession) -> float:
     return await get_discounted_price(product, db)
 
 
+def _price_changed_response(item: OrderItem, current_price: Decimal) -> dict:
+    previous_price = money(item.unit_price)
+    return {
+        "error": (
+            f"O preço deste item mudou de R$ {previous_price:.2f} para "
+            f"R$ {current_price:.2f}. Lance um novo pedido para adicionar "
+            "mais unidades pelo preço atual."
+        ),
+        "code": "price_changed",
+        "order_item_id": item.id,
+        "current_unit_price": as_float(current_price),
+    }
+
+
+def _matching_order_items(
+    order: Order, product_id: int, round_id: int | None
+) -> list[OrderItem]:
+    return [
+        item
+        for item in order.items
+        if item.product_id == product_id
+        and item.order_round_id == round_id
+        and not item.is_pending
+    ]
+
+
+async def _validate_item_removal(
+    db: AsyncSession,
+    order: Order,
+    item: OrderItem,
+    qty_change: int,
+    paid_product: Decimal,
+) -> dict | None:
+    paid_quantity = await item_net_paid_quantity(db, item.id)
+    remaining_quantity = item.quantity - qty_change
+    if remaining_quantity < paid_quantity:
+        return {
+            "error": (
+                "Não é possível remover uma quantidade já paga. "
+                "Estorne os itens pagos antes de removê-los."
+            )
+        }
+
+    projected_total = money(
+        money(order.total) - money(item.unit_price * qty_change)
+    )
+    if projected_total < paid_product:
+        return {
+            "error": (
+                "O ajuste deixaria o total da comanda abaixo do valor já pago. "
+                "Estorne o pagamento antes de remover o item."
+            )
+        }
+    return None
+
+
 async def _get_open_order_for_table(
     db: AsyncSession,
     table_id: int,
@@ -327,6 +383,7 @@ class OrderItemRequest(BaseModel):
     quantity: int = 1
     order_round_id: int | None = None
     order_id: int | None = None
+    order_item_id: int | None = None
 
     @field_validator("quantity")
     @classmethod
@@ -781,18 +838,80 @@ async def add_order_item(
 
     table_result = await db.execute(select(Table).where(Table.id == req.table_id))
     table = table_result.scalars().first()
+    is_counter_order = bool(table and table.is_balcao)
 
     unit_price = money(await _get_promotional_price(product, db))
 
-    existing_item = None
-    for item in order.items:
-        if item.product_id == req.product_id and item.order_round_id == req.order_round_id:
-            existing_item = item
-            break
+    requested_item = None
+    if req.order_item_id is not None:
+        requested_item = next(
+            (item for item in order.items if item.id == req.order_item_id), None
+        )
+        if (
+            requested_item is None
+            or requested_item.is_pending
+            or requested_item.product_id != req.product_id
+        ):
+            return {"error": "Item não encontrado na comanda"}
+
+    if is_counter_order and req.order_round_id is None:
+        # Balcão quick-add does not use rounds; consider every product line in
+        # the counter order so a previous price change is detected correctly.
+        matching_items = [
+            item
+            for item in order.items
+            if item.product_id == req.product_id and not item.is_pending
+        ]
+    else:
+        matching_items = _matching_order_items(
+            order, req.product_id, req.order_round_id
+        )
 
     stock_notification = None
     stock_broadcast_infos = []
+    affected_item: OrderItem | None = None
+    price_changed = False
+
     if req.quantity > 0:
+        existing_item = requested_item
+
+        if is_counter_order:
+            # Balcão não possui rodadas: quando o preço muda, as novas
+            # unidades entram em uma linha separada com o preço vigente.
+            if (
+                existing_item is not None
+                and money(existing_item.unit_price) != unit_price
+            ):
+                existing_item = None
+            if existing_item is None:
+                existing_item = next(
+                    (
+                        item
+                        for item in matching_items
+                        if money(item.unit_price) == unit_price
+                    ),
+                    None,
+                )
+            price_changed = existing_item is None and bool(matching_items)
+        else:
+            if existing_item is None and matching_items:
+                stale_item = next(
+                    (
+                        item
+                        for item in matching_items
+                        if money(item.unit_price) != unit_price
+                    ),
+                    None,
+                )
+                if stale_item is not None:
+                    return _price_changed_response(stale_item, unit_price)
+                existing_item = matching_items[0]
+            elif (
+                existing_item is not None
+                and money(existing_item.unit_price) != unit_price
+            ):
+                return _price_changed_response(existing_item, unit_price)
+
         try:
             stock_product, stock_notification = await _check_and_consume_stock(
                 db,
@@ -812,8 +931,9 @@ async def add_order_item(
             existing_item.quantity += req.quantity
             if existing_item.unit_cost is None or existing_item.unit_cost == ZERO:
                 existing_item.unit_cost = resolved_sale_unit_cost(product, stock_product)
+            affected_item = existing_item
         else:
-            order_item = OrderItem(
+            affected_item = OrderItem(
                 order_id=order.id,
                 order_round_id=req.order_round_id,
                 product_id=product.id,
@@ -821,38 +941,39 @@ async def add_order_item(
                 unit_price=unit_price,
                 unit_cost=resolved_sale_unit_cost(product, stock_product),
             )
-            db.add(order_item)
+            db.add(affected_item)
     else:
-        if not existing_item:
+        candidates = (
+            [requested_item]
+            if requested_item is not None
+            else sorted(matching_items, key=lambda item: item.id, reverse=True)
+        )
+        if not candidates:
             return {"error": "Item não encontrado na comanda"}
 
-        qty_change = min(abs(req.quantity), existing_item.quantity)
-        paid_quantity = await item_net_paid_quantity(db, existing_item.id)
-        remaining_quantity = existing_item.quantity - qty_change
-        if remaining_quantity < paid_quantity:
-            return {
-                "error": (
-                    "Não é possível remover uma quantidade já paga. "
-                    "Estorne os itens pagos antes de removê-los."
-                )
-            }
-
         paid_product, _ = await order_net_paid(db, order.id)
-        projected_total = money(
-            money(order.total) - money(existing_item.unit_price * qty_change)
-        )
-        if projected_total < paid_product:
-            return {
-                "error": (
-                    "O ajuste deixaria o total da comanda abaixo do valor já pago. "
-                    "Estorne o pagamento antes de remover o item."
-                )
-            }
+        removal_error = None
+        for candidate in candidates:
+            qty_change = min(abs(req.quantity), candidate.quantity)
+            error = await _validate_item_removal(
+                db, order, candidate, qty_change, paid_product
+            )
+            if error is None:
+                affected_item = candidate
+                break
+            if removal_error is None:
+                removal_error = error
 
+        if affected_item is None:
+            return removal_error or {"error": "Item não encontrado na comanda"}
+
+        qty_change = min(abs(req.quantity), affected_item.quantity)
+        remaining_quantity = affected_item.quantity - qty_change
         if remaining_quantity == 0:
-            await db.delete(existing_item)
+            await db.delete(affected_item)
+            affected_item = None
         else:
-            existing_item.quantity = remaining_quantity
+            affected_item.quantity = remaining_quantity
 
         try:
             stock_product, unit_quantity = await _resolve_pack_stock(db, product, qty_change)
@@ -934,6 +1055,13 @@ async def add_order_item(
         "product": product.name,
         "quantity": req.quantity,
         "stock_remaining": stock_remaining,
+        "order_item_id": affected_item.id if affected_item else None,
+        "unit_price": (
+            as_float(affected_item.unit_price)
+            if affected_item
+            else as_float(unit_price)
+        ),
+        "price_changed": price_changed,
     }
 
 

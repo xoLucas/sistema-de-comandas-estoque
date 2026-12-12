@@ -15,6 +15,11 @@ from app.models.user import User
 from app.models.payment import OrderPaymentAllocation, PaymentRefundItem
 from app.core.timezone import as_local
 from app.routers.auth_deps import get_current_user, require_role
+from app.services.money_service import money
+from app.services.promotion_service import (
+    calculate_discounted_price,
+    get_active_promotion_map,
+)
 from app.services.stock_service import is_pack, pack_stock_for_product, stock_status
 
 router = APIRouter(prefix="/api", tags=["tables"])
@@ -116,6 +121,7 @@ async def get_table_detail(
     open_orders = order_result.scalars().all()
 
     item_ids = [item.id for order in open_orders for item in order.items]
+    promo_map = await get_active_promotion_map(db)
     paid_quantity_map: dict[int, int] = {}
     refunded_quantity_map: dict[int, int] = {}
     if item_ids:
@@ -145,6 +151,12 @@ async def get_table_detail(
     def _item_payload(item: OrderItem) -> dict:
         product = item.product
         product_stock = pack_stock_for_product(product) if is_pack(product) else product.stock
+        discount_pct, _ = promo_map.get(product.id, (0, None))
+        current_unit_price = (
+            calculate_discounted_price(product.price, discount_pct)
+            if discount_pct
+            else money(product.price)
+        )
         return {
             "id": item.id,
             "product_id": item.product_id,
@@ -156,6 +168,8 @@ async def get_table_detail(
                 - refunded_quantity_map.get(item.id, 0),
             ),
             "unit_price": float(item.unit_price),
+            "current_unit_price": float(current_unit_price),
+            "price_changed": money(item.unit_price) != current_unit_price,
             "subtotal": float(item.unit_price * item.quantity),
             "category": product.category,
             "product_stock": product_stock,

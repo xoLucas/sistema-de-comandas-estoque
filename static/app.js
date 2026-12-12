@@ -567,16 +567,16 @@ function handleStockUpdate(data) {
     }
 
     // Update table detail view (comanda aberta na mesa)
-    const tableStockEl = document.getElementById('table-stock-' + productId);
-    const tableAddBtn = document.getElementById('table-add-btn-' + productId);
-    if (tableStockEl) {
+    const tableStockEls = document.querySelectorAll('[data-table-stock-product="' + productId + '"]');
+    tableStockEls.forEach(tableStockEl => {
         console.log('[STOCK WS] updating table stock for product', productId, 'to', stock);
         tableStockEl.innerHTML = 'Estoque: <strong>' + Math.max(0, stock) + '</strong>';
-    }
-    if (tableAddBtn) {
-        tableAddBtn.disabled = stock <= 0;
-        console.log('[STOCK WS] table add button for product', productId, 'disabled=', stock <= 0);
-    }
+    });
+    const tableAddBtns = document.querySelectorAll('[data-table-add-product="' + productId + '"]');
+    tableAddBtns.forEach(tableAddBtn => {
+        tableAddBtn.disabled = stock <= 0 || tableAddBtn.dataset.priceChanged === 'true';
+        console.log('[STOCK WS] table add button for product', productId, 'disabled=', tableAddBtn.disabled);
+    });
 }
 
 async function loadNotifications() {
@@ -1084,17 +1084,22 @@ function renderPedidos(data) {
             } else if (paidQty > 0) {
                 paidBadge = ' <span style="color:var(--blue);font-size:10px;">(' + paidQty + '/' + item.quantity + ' pago)</span>';
             }
+            const priceChanged = !!item.price_changed;
+            const priceWarning = priceChanged
+                ? `<div class="item-price-warning">Preço atual: <strong>${formatCurrency(item.current_unit_price)}</strong>. Lance um novo pedido para adicionar mais unidades.</div>`
+                : '';
             return `
             <div class="pedido-item ${paidClass}">
                 <div class="item-info">
                     <div class="item-name">${item.product_name}${paidBadge}</div>
                     <div class="item-meta">${formatCurrency(item.unit_price)} cada | ${item.category}</div>
-                    <div class="item-stock" id="table-stock-${item.product_id}">Estoque: <strong>${item.product_stock}</strong></div>
+                    ${priceWarning}
+                    <div class="item-stock" data-table-stock-product="${item.product_id}">Estoque: <strong>${item.product_stock}</strong></div>
                 </div>
                 <div class="item-actions">
-                    <button class="btn-remove" onclick="removeItemFromRound(${item.product_id}, ${pedido.id})">-</button>
+                    <button class="btn-remove" onclick="removeItemFromRound(${item.id}, ${item.product_id}, ${pedido.id})">-</button>
                     <span class="qty">${item.quantity}</span>
-                    <button class="btn-add" id="table-add-btn-${item.product_id}" onclick="addItemToRound(${item.product_id}, ${pedido.id})" ${item.product_stock <= 0 ? 'disabled' : ''}>+</button>
+                    <button class="btn-add" data-table-add-product="${item.product_id}" data-price-changed="${priceChanged ? 'true' : 'false'}" onclick="addItemToRound(${item.id}, ${item.product_id}, ${pedido.id})" ${item.product_stock <= 0 || priceChanged ? 'disabled' : ''}>+</button>
                 </div>
             </div>
             `;
@@ -1482,21 +1487,19 @@ async function confirmPedido() {
 
 // ====== INDIVIDUAL ITEM ADJUSTMENT WITHIN A ROUND ======
 function updateTableItemStockLocal(productId, stock) {
-    const stockEl = document.getElementById('table-stock-' + productId);
-    const addBtn = document.getElementById('table-add-btn-' + productId);
-    if (stockEl) {
+    document.querySelectorAll('[data-table-stock-product="' + productId + '"]').forEach(stockEl => {
         stockEl.innerHTML = 'Estoque: <strong>' + Math.max(0, stock) + '</strong>';
-    }
-    if (addBtn) {
-        addBtn.disabled = stock <= 0;
-    }
+    });
+    document.querySelectorAll('[data-table-add-product="' + productId + '"]').forEach(addBtn => {
+        addBtn.disabled = stock <= 0 || addBtn.dataset.priceChanged === 'true';
+    });
 }
 
-async function addItemToRound(productId, roundId) {
+async function addItemToRound(itemId, productId, roundId) {
     try {
         const res = await apiFetch(API_BASE + '/comanda/item', {
             method: 'POST',
-            body: JSON.stringify({ table_id: TABLE_ID, order_id: currentOrderId, product_id: productId, quantity: 1, order_round_id: roundId })
+            body: JSON.stringify({ table_id: TABLE_ID, order_id: currentOrderId, product_id: productId, quantity: 1, order_round_id: roundId, order_item_id: itemId })
         });
         const data = await res.json();
         if (data.error) {
@@ -1505,6 +1508,9 @@ async function addItemToRound(productId, roundId) {
                 return;
             }
             alert(data.error);
+            if (data.code === 'price_changed') {
+                await loadTableDetail();
+            }
             return;
         }
         await loadTableDetail();
@@ -1514,11 +1520,11 @@ async function addItemToRound(productId, roundId) {
     } catch (err) { alert('Erro ao adicionar item'); }
 }
 
-async function removeItemFromRound(productId, roundId) {
+async function removeItemFromRound(itemId, productId, roundId) {
     try {
         const res = await apiFetch(API_BASE + '/comanda/item', {
             method: 'POST',
-            body: JSON.stringify({ table_id: TABLE_ID, order_id: currentOrderId, product_id: productId, quantity: -1, order_round_id: roundId })
+            body: JSON.stringify({ table_id: TABLE_ID, order_id: currentOrderId, product_id: productId, quantity: -1, order_round_id: roundId, order_item_id: itemId })
         });
         const data = await res.json();
         if (data.error) {
@@ -7270,6 +7276,9 @@ async function changeBalcaoQty(productId, delta) {
             stockEl.innerHTML = 'Estoque: <strong>' + data.stock_remaining + '</strong>';
             const card = stockEl.closest('.balcao-product-card');
             if (card) card.dataset.stock = data.stock_remaining;
+        }
+        if (data.price_changed) {
+            alert('O preço deste produto mudou. As novas unidades foram adicionadas em uma linha separada por ' + formatCurrency(data.unit_price) + '.');
         }
     } catch (err) {
         alert('Erro ao atualizar item');

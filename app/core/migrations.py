@@ -250,6 +250,72 @@ async def _product_pack_active_cascade(conn: AsyncConnection) -> None:
     )
 
 
+async def _ficha_notification_waiter_backfill(conn: AsyncConnection) -> None:
+    """Replace the legacy hardcoded ficha waiter with the order's closer."""
+    await conn.execute(
+        text(
+            """
+            UPDATE notifications AS notification
+            SET details = jsonb_set(
+                notification.details::jsonb,
+                '{waiter_name}',
+                to_jsonb(order_closer.name)
+            )::json
+            FROM orders AS order_row
+            JOIN users AS order_closer ON order_closer.id = order_row.closed_by_id
+            WHERE notification.type = 'printer_failure'
+              AND (notification.details->>'ficha_mode')::boolean = TRUE
+              AND notification.details->>'waiter_name' IN ('Balcão', 'Balcão 2')
+              AND (notification.details->>'order_id')::integer = order_row.id
+              AND order_closer.name IS NOT NULL
+            """
+        )
+    )
+
+
+async def _secondary_balcao_schema(conn: AsyncConnection) -> None:
+    statements = [
+        "ALTER TABLE tables ADD COLUMN IF NOT EXISTS balcao_number INTEGER",
+        """
+        WITH numbered AS (
+            SELECT id, ROW_NUMBER() OVER (ORDER BY id) AS rn
+            FROM tables
+            WHERE is_balcao = TRUE
+        )
+        UPDATE tables AS table_row
+        SET balcao_number = numbered.rn
+        FROM numbered
+        WHERE table_row.id = numbered.id
+          AND table_row.balcao_number IS NULL
+        """,
+        """
+        INSERT INTO tables (
+            number,
+            name,
+            status,
+            is_balcao,
+            active,
+            display_order,
+            balcao_number
+        )
+        SELECT -1, 'Balcão 2', 'vazia', TRUE, TRUE, 0, 2
+        WHERE EXISTS (
+            SELECT 1 FROM tables
+            WHERE is_balcao = TRUE AND balcao_number = 1
+        )
+          AND NOT EXISTS (
+            SELECT 1 FROM tables
+            WHERE is_balcao = TRUE AND balcao_number = 2
+        )
+          AND NOT EXISTS (
+            SELECT 1 FROM tables WHERE number = -1
+        )
+        """,
+    ]
+    for statement in statements:
+        await conn.execute(text(statement))
+
+
 MIGRATIONS: tuple[Migration, ...] = (
     ("20260905_01_financial_integrity_schema", _financial_integrity_schema),
     ("20260906_03_refund_service_recognition", _refund_service_recognition_schema),
@@ -263,6 +329,8 @@ MIGRATIONS: tuple[Migration, ...] = (
     ("20261026_01_table_display_order", _table_display_order_schema),
     ("20261026_02_user_hidden", _user_hidden_schema),
     ("20261026_03_product_pack_active_cascade", _product_pack_active_cascade),
+    ("20261211_01_secondary_balcao", _secondary_balcao_schema),
+    ("20261211_02_ficha_notification_waiter", _ficha_notification_waiter_backfill),
 )
 
 

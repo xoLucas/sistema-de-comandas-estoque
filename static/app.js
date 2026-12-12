@@ -338,9 +338,13 @@ function highlightNav(page) {
     if (nav) nav.classList.add('active');
 }
 
+function isSecondaryBalcao(t) {
+    return Boolean(t && t.is_balcao && (Number(t.balcao_number) || 1) > 1);
+}
+
 function updateTableCard(t) {
     const grid = document.getElementById('table-grid');
-    if (!grid) return;
+    if (!grid || isSecondaryBalcao(t)) return;
     const tableHref = t.is_balcao ? '/balcao/' + t.id : '/mesa/' + t.id;
     let card = grid.querySelector(`.table-card[href="${tableHref}"]`);
     const totalText = t.has_open_order ? formatCurrency(Math.max(0, t.total - (t.partial_payment || 0))) : '';
@@ -893,7 +897,7 @@ async function loadTables() {
         const res = await apiFetch(API_BASE + '/mesas');
         const tables = await res.json();
         grid.innerHTML = '';
-        tables.forEach(t => {
+        tables.filter(t => !isSecondaryBalcao(t)).forEach(t => {
             const card = document.createElement('a');
             card.href = t.is_balcao ? '/balcao/' + t.id : '/mesa/' + t.id;
             card.className = 'table-card status-' + t.status;
@@ -3384,7 +3388,7 @@ async function loadSales() {
                     return `
                     <div class="sale-card" onclick="openSaleDetailModal(${sales.indexOf(s)})" style="cursor:pointer;">
                         <div class="sale-header">
-                            <span class="sale-table">${s.is_balcao ? 'Balcão' : (s.table_label || 'Mesa ' + s.table_number)}${isFiado ? ' · Fiado' : ''}</span>
+                            <span class="sale-table">${s.table_label || (s.is_balcao ? 'Balcão' : 'Mesa ' + s.table_number)}${isFiado ? ' · Fiado' : ''}</span>
                             <span class="sale-time">${s.closed_at ? _fmtDateTime(s.closed_at) : ''}</span>
                         </div>
                         <div class="sale-details">
@@ -3436,7 +3440,7 @@ async function loadEstornadas() {
             return `
             <div class="sale-card" style="border-color:var(--red);" onclick="openSaleDetailModal(${idx})" style="cursor:pointer;">
                 <div class="sale-header">
-                    <span class="sale-table">${s.is_balcao ? 'Balcão' : (s.table_label || 'Mesa ' + s.table_number)}</span>
+                    <span class="sale-table">${s.table_label || (s.is_balcao ? 'Balcão' : 'Mesa ' + s.table_number)}</span>
                     <span class="sale-time">${s.closed_at ? _fmtDateTime(s.closed_at) : ''}</span>
                 </div>
                 <div class="sale-details">
@@ -3499,7 +3503,7 @@ function openSaleDetailModal(index) {
     `).join('');
     document.getElementById('sale-detail-content').innerHTML = `
         <div class="report-summary">
-            <div class="summary-row"><span>Mesa</span><span>${s.is_balcao ? 'Balcão' : (s.table_label || 'Mesa ' + s.table_number)}</span></div>
+            <div class="summary-row"><span>Mesa</span><span>${s.table_label || (s.is_balcao ? 'Balcão' : 'Mesa ' + s.table_number)}</span></div>
             <div class="summary-row"><span>Garçom</span><span>${s.waiter_name || 'N/A'}</span></div>
             ${s.customer_name ? `<div class="summary-row"><span>Cliente</span><span>${s.customer_name}</span></div>` : ''}
             <div class="summary-row"><span>Itens</span><span>${s.items_count}</span></div>
@@ -4607,7 +4611,8 @@ const SETTINGS_GROUPS = [
         keys: [
             'printer_1_name', 'printer_1_ip', 'printer_1_port', 'printer_1_width',
             'printer_2_name', 'printer_2_ip', 'printer_2_port', 'printer_2_width',
-            'printer_nota', 'printer_cozinha', 'printer_bar'
+            'printer_nota', 'printer_nota_balcao_1', 'printer_nota_balcao_2',
+            'printer_cozinha', 'printer_bar'
         ]
     }
 ];
@@ -4631,7 +4636,13 @@ function _getSettingInputHtml(s) {
                 <span class="toggle-label">Ativado</span>
             </label>`;
     }
-    if (['printer_nota', 'printer_cozinha', 'printer_bar'].includes(s.key)) {
+    if ([
+        'printer_nota',
+        'printer_nota_balcao_1',
+        'printer_nota_balcao_2',
+        'printer_cozinha',
+        'printer_bar',
+    ].includes(s.key)) {
         const printer1Name = appSettings['printer_1_name'] || 'Impressora 1';
         const printer2Name = appSettings['printer_2_name'] || 'Impressora 2';
         const val1 = s.value === '1' ? 'selected' : '';
@@ -5695,7 +5706,7 @@ async function loadCustomerOrders(customerId, page) {
             return `
             <div class="sale-card" onclick="openCustomerOrderDetail(${idx})" style="cursor:pointer;">
                 <div class="sale-header">
-                    <span class="sale-table">Comanda #${s.order_id} - ${s.is_balcao ? 'Balcão' : (s.table_label || 'Mesa ' + s.table_number)}</span>
+                    <span class="sale-table">Comanda #${s.order_id} - ${s.table_label || (s.is_balcao ? 'Balcão' : 'Mesa ' + s.table_number)}</span>
                     <span class="sale-time">${s.closed_at ? _fmtDateTime(s.closed_at) : '-'}</span>
                 </div>
                 <div class="sale-total">${formatCurrency(orderTotal)}</div>
@@ -6907,18 +6918,39 @@ let balcaoInitialStock = {};
 let balcaoCurrentOrder = null;
 let balcaoCurrentCustomerId = null;
 let balcaoCurrentCustomerName = null;
-const FICHA_MODE_KEY = 'lads_balcao_ficha_mode';
-let balcaoFichaMode = localStorage.getItem(FICHA_MODE_KEY) === 'true';
+const FICHA_MODE_KEY_PREFIX = 'lads_balcao_ficha_mode_';
+const LEGACY_FICHA_MODE_KEY = 'lads_balcao_ficha_mode';
+let balcaoFichaMode = localStorage.getItem(LEGACY_FICHA_MODE_KEY) === 'true';
 let balcaoCurrentCategory = 'TODOS';
 let balcaoCurrentSearch = '';
 let balcaoSearchDebounce = null;
 let balcaoShowOnlyInStock = true;
 let balcaoReopenAfterSale = true;
 let balcaoCloseRequestKey = null;
+let balcaoFichaModeInitialized = false;
+
+function getBalcaoFichaModeKey() {
+    return FICHA_MODE_KEY_PREFIX + TABLE_ID;
+}
+
+function initBalcaoFichaMode(balcaoNumber) {
+    if (typeof TABLE_ID === 'undefined' || balcaoFichaModeInitialized) return;
+    const key = getBalcaoFichaModeKey();
+    const saved = localStorage.getItem(key);
+    if (saved !== null) {
+        balcaoFichaMode = saved === 'true';
+    } else {
+        const legacy = localStorage.getItem(LEGACY_FICHA_MODE_KEY);
+        balcaoFichaMode = (Number(balcaoNumber) || 1) === 1 && legacy === 'true';
+        localStorage.setItem(key, String(balcaoFichaMode));
+    }
+    balcaoFichaModeInitialized = true;
+    updateFichaModeButton();
+}
 
 function toggleBalcaoFichaMode() {
     balcaoFichaMode = !balcaoFichaMode;
-    localStorage.setItem(FICHA_MODE_KEY, String(balcaoFichaMode));
+    localStorage.setItem(getBalcaoFichaModeKey(), String(balcaoFichaMode));
     updateFichaModeButton();
 }
 
@@ -6945,7 +6977,9 @@ async function loadBalcaoDetail() {
             alert(data.error);
             return;
         }
-        document.getElementById('balcao-title').textContent = 'BALCÃO';
+        const balcaoLabel = data.label || 'Balcão';
+        initBalcaoFichaMode(data.balcao_number);
+        document.getElementById('balcao-title').textContent = balcaoLabel.toUpperCase();
         if (!data.order_id) {
             balcaoCurrentOrder = null;
             balcaoCurrentCustomerId = null;
@@ -6953,7 +6987,7 @@ async function loadBalcaoDetail() {
             closeBalcaoCloseModal();
             closePartialPaymentModal();
             closeFiadoModal();
-            document.getElementById('balcao-status').textContent = 'Balcão fechado';
+            document.getElementById('balcao-status').textContent = balcaoLabel + ' fechado';
             renderBalcaoCustomerDisplay();
             renderBalcaoCart(null);
             updateBalcaoOperationButtons();
@@ -6974,6 +7008,28 @@ async function loadBalcaoDetail() {
         loadBalcaoProducts();
     } catch (err) {
         console.error('Erro ao carregar balcão', err);
+    }
+}
+
+async function loadBalcaoSwitch() {
+    const link = document.getElementById('balcao-switch-link');
+    if (!link || typeof TABLE_ID === 'undefined') return;
+    try {
+        const res = await apiFetch(API_BASE + '/mesas');
+        const tables = await res.json();
+        const balcoes = (tables || [])
+            .filter(t => t.is_balcao)
+            .sort((a, b) => (Number(a.balcao_number) || 1) - (Number(b.balcao_number) || 1));
+        const other = balcoes.find(t => String(t.id) !== String(TABLE_ID));
+        if (!other) {
+            link.style.display = 'none';
+            return;
+        }
+        link.href = '/balcao/' + other.id;
+        link.textContent = other.label;
+        link.style.display = '';
+    } catch (err) {
+        link.style.display = 'none';
     }
 }
 
@@ -8246,7 +8302,7 @@ function renderDashboardSalesLog(data) {
         const isConsignment = entry.entry_type === 'consignado';
         const title = isConsignment
             ? `Consignado #${entry.consignment_id}`
-            : `${entry.is_balcao ? 'Balcão' : (entry.table_label || 'Mesa ' + entry.table_number)} · Comanda #${entry.order_id}`;
+            : `${entry.table_label || (entry.is_balcao ? 'Balcão' : 'Mesa ' + entry.table_number)} · Comanda #${entry.order_id}`;
         const date = entry.closed_at || entry.created_at;
         const total = isConsignment ? entry.total : round(entry.total + entry.service_charge_amount, 2);
         const status = isConsignment ? (statusLabels[entry.status] || entry.status || '-') : 'Finalizada';
@@ -8320,7 +8376,7 @@ function openDashboardSaleDetail(index) {
         <div class="report-summary">
             <div class="summary-row"><span>Cliente</span><span>${escapeHtml(entry.customer_name || 'Não informado')}</span></div>
             <div class="summary-row"><span>Garçom</span><span>${escapeHtml(entry.waiter_name || 'N/A')}</span></div>
-            <div class="summary-row"><span>${isConsignment ? 'Status' : 'Mesa'}</span><span>${escapeHtml(isConsignment ? (entry.status || '-') : (entry.is_balcao ? 'Balcão' : (entry.table_label || 'Mesa ' + entry.table_number)))}</span></div>
+            <div class="summary-row"><span>${isConsignment ? 'Status' : 'Mesa'}</span><span>${escapeHtml(isConsignment ? (entry.status || '-') : (entry.table_label || (entry.is_balcao ? 'Balcão' : 'Mesa ' + entry.table_number)))}</span></div>
             <div class="summary-row"><span>Data/Hora</span><span>${entry.closed_at || entry.created_at ? _fmtDateTime(entry.closed_at || entry.created_at) : '-'}</span></div>
             ${isConsignment ? `<div class="summary-row"><span>Vencimento</span><span>${entry.due_date ? new Date(entry.due_date + 'T00:00:00').toLocaleDateString('pt-BR') : '-'}</span></div>` : ''}
             <div class="summary-row"><span>Total de produtos</span><span>${formatCurrency(isConsignment ? entry.product_total : entry.total)}</span></div>

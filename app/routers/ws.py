@@ -58,6 +58,7 @@ async def _build_table_payload(table_id: int) -> dict | None:
             "name": table.name,
             "status": table.status,
             "is_balcao": table.is_balcao,
+            "balcao_number": table.balcao_number,
             "total": round(total, 2),
             "partial_payment": round(partial_payment, 2),
             "partial_service_charge": round(partial_service_charge, 2),

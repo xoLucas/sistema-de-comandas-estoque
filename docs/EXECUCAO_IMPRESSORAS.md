@@ -322,7 +322,9 @@ A tela de login deve aparecer.
 | `printer_2_width` | `48` |
 | `printer_cozinha` | `1` |
 | `printer_bar` | `2` |
-| `printer_nota` | `1` ou `2` |
+| `printer_nota` | `1` ou `2` (notas de mesas) |
+| `printer_nota_balcao_1` | `1` ou `2` (notas e fichas do Balcão) |
+| `printer_nota_balcao_2` | `1` ou `2` (notas e fichas do Balcão 2) |
 
 5. Se algum valor estiver diferente, corrija.
 

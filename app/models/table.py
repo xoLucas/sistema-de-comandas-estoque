@@ -13,6 +13,7 @@ class Table(Base):
     name: Mapped[str | None] = mapped_column(String(100), nullable=True, default=None)
     status: Mapped[str] = mapped_column(String(20), default="vazia", nullable=False)
     is_balcao: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
+    balcao_number: Mapped[int | None] = mapped_column(Integer, nullable=True, default=None)
     active: Mapped[bool] = mapped_column(Boolean, default=True, nullable=False)
     display_order: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
     created_at: Mapped[datetime] = mapped_column(
@@ -28,7 +29,10 @@ class Table(Base):
     def label(self) -> str:
         """Return the display label, preferring the custom name when set."""
         if self.is_balcao:
-            return "Balcão"
+            if self.name:
+                return self.name
+            number = self.balcao_number or 1
+            return "Balcão" if number == 1 else f"Balcão {number}"
         if self.name:
             return self.name
         return f"Mesa {self.number}"

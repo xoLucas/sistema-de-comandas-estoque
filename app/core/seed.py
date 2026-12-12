@@ -47,7 +47,14 @@ SEED_TABLES = [
     {"number": 8, "status": "vazia", "is_balcao": False},
     {"number": 9, "status": "vazia", "is_balcao": False},
     {"number": 10, "status": "vazia", "is_balcao": False},
-    {"number": 0, "status": "vazia", "is_balcao": True},
+    {"number": 0, "status": "vazia", "is_balcao": True, "balcao_number": 1},
+    {
+        "number": -1,
+        "name": "Balcão 2",
+        "status": "vazia",
+        "is_balcao": True,
+        "balcao_number": 2,
+    },
 ]
 
 SEED_PRODUCTS = [
@@ -251,7 +258,9 @@ SEED_SETTINGS = [
     {"key": "printer_2_ip", "value": "192.168.1.102", "label": "IP da Impressora 2", "description": "Endereço IP da segunda impressora térmica (sugestão: 192.168.1.102)", "type": "string"},
     {"key": "printer_2_port", "value": "9100", "label": "Porta da Impressora 2", "description": "Porta de rede da segunda impressora térmica (padrão 9100)", "type": "number"},
     {"key": "printer_2_width", "value": "48", "label": "Largura da Impressora 2 (colunas)", "description": "Número de colunas de texto (32 para 58mm, 48 para 80mm)", "type": "number"},
-    {"key": "printer_nota", "value": "1", "label": "Impressora para Nota", "description": "Qual impressora imprime a nota não fiscal (1 ou 2)", "type": "string"},
+    {"key": "printer_nota", "value": "1", "label": "Impressora para Nota (Mesas)", "description": "Qual impressora imprime a nota não fiscal das mesas (1 ou 2)", "type": "string"},
+    {"key": "printer_nota_balcao_1", "value": "", "label": "Impressora para Nota — Balcão 1", "description": "Impressora das notas e fichas do Balcão (1 ou 2)", "type": "string"},
+    {"key": "printer_nota_balcao_2", "value": "", "label": "Impressora para Nota — Balcão 2", "description": "Impressora das notas e fichas do Balcão 2 (1 ou 2)", "type": "string"},
     {"key": "printer_cozinha", "value": "1", "label": "Impressora para Cozinha", "description": "Qual impressora imprime pedidos da cozinha (1 ou 2)", "type": "string"},
     {"key": "printer_bar", "value": "2", "label": "Impressora para Bar", "description": "Qual impressora imprime pedidos do bar (1 ou 2)", "type": "string"},
     {"key": "theme_mode", "value": "dark", "label": "Tema da Interface", "description": "Modo de exibição do sistema: claro (light) ou escuro (dark)", "type": "string"},
@@ -420,6 +429,23 @@ async def ensure_settings(session) -> None:
                 row.label = s["label"]
                 row.description = s["description"]
                 row.type = s["type"]
+
+    # New per-balcony printer settings start with the current global printer.
+    # After this initial inheritance each balcony remains independent.
+    global_result = await session.execute(
+        select(Setting).where(Setting.key == "printer_nota")
+    )
+    global_setting = global_result.scalar_one_or_none()
+    inherited_printer = (
+        global_setting.value
+        if global_setting and (global_setting.value or "").strip()
+        else "1"
+    )
+    for key in ("printer_nota_balcao_1", "printer_nota_balcao_2"):
+        result = await session.execute(select(Setting).where(Setting.key == key))
+        row = result.scalar_one_or_none()
+        if row is not None and not (row.value or "").strip():
+            row.value = inherited_printer
 
 
 async def seed_pack_products(session) -> None:

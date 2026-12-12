@@ -4786,6 +4786,33 @@ header .subtitle {
     margin-bottom: 12px;
 }
 
+.balcao-title-row {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    min-width: 0;
+}
+
+.balcao-switch-btn {
+    color: var(--text-muted);
+    text-decoration: none;
+    font-size: 12px;
+    font-weight: 600;
+    padding: 5px 9px;
+    border-radius: var(--radius);
+    background: var(--surface);
+    border: 1px solid var(--border);
+    white-space: nowrap;
+    flex-shrink: 0;
+    transition: background 0.15s, color 0.15s;
+}
+
+.balcao-switch-btn:hover,
+.balcao-switch-btn:active {
+    color: var(--text);
+    background: var(--surface-hover);
+}
+
 .balcao-layout {
     display: flex;
     flex-direction: column;

@@ -37,7 +37,12 @@ async def list_tables(
     result = await db.execute(
         select(Table)
         .where(Table.active == True)
-        .order_by(Table.is_balcao, Table.display_order, Table.number)
+        .order_by(
+            Table.is_balcao,
+            Table.balcao_number,
+            Table.display_order,
+            Table.number,
+        )
     )
     tables = result.scalars().all()
 
@@ -65,6 +70,7 @@ async def list_tables(
                 "name": t.name,
                 "status": t.status,
                 "is_balcao": t.is_balcao,
+                "balcao_number": t.balcao_number,
                 "total": round(total, 2),
                 "partial_payment": round(partial_payment, 2),
                 "partial_service_charge": round(partial_service_charge, 2),
@@ -216,6 +222,7 @@ async def get_table_detail(
         "number": table.number,
         "name": table.name,
         "is_balcao": table.is_balcao,
+        "balcao_number": table.balcao_number,
         "label": table.label,
         "status": table.status,
         "total": first_order["total"] if first_order else 0.0,

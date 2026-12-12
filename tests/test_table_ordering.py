@@ -38,8 +38,15 @@ class TableOrderingIntegrationTests(unittest.IsolatedAsyncioTestCase):
             self.manager = await db.scalar(
                 select(User).where(User.role == "gerente").order_by(User.id)
             )
-            self.balcao = await db.scalar(
-                select(Table).where(Table.is_balcao == True).order_by(Table.id)
+            balcoes = await db.execute(
+                select(Table)
+                .where(Table.is_balcao == True)
+                .order_by(Table.balcao_number, Table.id)
+            )
+            self.balcoes = list(balcoes.scalars().all())
+            self.balcao = self.balcoes[0]
+            self.secondary_balcao = (
+                self.balcoes[1] if len(self.balcoes) > 1 else None
             )
             original_rows = await db.execute(
                 select(Table.id, Table.display_order)
@@ -128,7 +135,16 @@ class TableOrderingIntegrationTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn(self.active_b.id, ids)
         self.assertNotIn(self.archived.id, ids)
         self.assertLess(ids.index(self.active_a.id), ids.index(self.active_b.id))
-        self.assertEqual(ids[-1], self.balcao.id)
+        self.assertIn(self.balcao.id, ids)
+        if self.secondary_balcao:
+            self.assertIn(self.secondary_balcao.id, ids)
+            self.assertLess(
+                ids.index(self.balcao.id),
+                ids.index(self.secondary_balcao.id),
+            )
+            self.assertEqual(ids[-1], self.secondary_balcao.id)
+        else:
+            self.assertEqual(ids[-1], self.balcao.id)
 
     async def test_reorder_persists_sequential_display_orders(self) -> None:
         all_ids = [table_id for table_id, _ in self.original_order] + self.created_ids

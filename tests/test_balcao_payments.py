@@ -396,7 +396,10 @@ class BalcaoPaymentsIntegrationTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(
                 consignment.credited_waiter_name, world["manager"].name
             )
-            self.assertEqual(consignment.notes, "Gerado da comanda do Balcão")
+            self.assertEqual(
+                consignment.notes,
+                f"Gerado da comanda do {world['table'].label}",
+            )
 
             source_order = await db.get(Order, order.id)
             self.assertEqual(source_order.status, "finalizada")

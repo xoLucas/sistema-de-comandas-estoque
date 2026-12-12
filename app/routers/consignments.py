@@ -906,7 +906,7 @@ async def convert_order_to_consignment(
         )
 
     consignment_origin = (
-        "Gerado da comanda do Balcão"
+        f"Gerado da comanda do {order.table.label if order.table else 'Balcão'}"
         if is_counter_order
         else f"Gerado da comanda da mesa {order.table.label if order.table else order.table_id}"
     )

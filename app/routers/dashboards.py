@@ -911,7 +911,7 @@ async def dashboard_vendas(
     )
     by_table = []
     for tid, number, name, is_balcao_flag, total, count in table_result.all():
-        label = "Balcão" if is_balcao_flag else (name or f"Mesa {number}")
+        label = name or ("Balcão" if is_balcao_flag else f"Mesa {number}")
         by_table.append({
             "id": tid,
             "label": label,

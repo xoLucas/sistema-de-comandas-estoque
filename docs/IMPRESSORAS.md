@@ -255,7 +255,9 @@ http://192.168.1.10:8000
 | `printer_2_width` | `48` |
 | `printer_cozinha` | `1` |
 | `printer_bar` | `2` |
-| `printer_nota` | `1` (ou `2`, conforme preferir) |
+| `printer_nota` | `1` (ou `2`, conforme preferir — usado pelas notas de mesas) |
+| `printer_nota_balcao_1` | `1` ou `2` (notas e fichas do Balcão) |
+| `printer_nota_balcao_2` | `1` ou `2` (notas e fichas do Balcão 2) |
 
 5. Salve as configurações.
 
@@ -289,13 +291,20 @@ Você pode ajustar isso em:
 
 ## 11. Tipos de tickets impressos
 
-O sistema imprime três tipos de tickets:
+O sistema imprime quatro tipos de tickets:
 
 1. **Ticket de cozinha** → itens que precisam de preparo
 2. **Ticket de bar** → bebidas
 3. **Nota não fiscal / recibo** → conta finalizada do cliente
+4. **Ficha** → uma por unidade, no modo ficha do balcão
 
-A nota não fiscal é impressa na impressora configurada em `printer_nota`.
+As notas de **mesas** são impressas na impressora configurada em `printer_nota`.
+
+As notas e fichas do **Balcão** e do **Balcão 2** usam, respectivamente,
+`printer_nota_balcao_1` e `printer_nota_balcao_2`. Não existe fallback entre
+balcões: se a impressora do balcão não estiver configurada ou estiver offline,
+a venda é concluída e uma notificação de falha de impressão é gerada para
+reimpressão em outra impressora.
 
 ---
 

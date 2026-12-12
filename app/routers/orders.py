@@ -35,7 +35,16 @@ from app.services.stock_service import (
     stock_status,
     validate_pack_configuration,
 )
-from app.services.printer_service import build_order_receipt, build_kitchen_ticket, build_bar_ticket, build_ficha_ticket, schedule_function_printer_send, get_printer_for_function
+from app.services.printer_service import (
+    build_order_receipt,
+    build_kitchen_ticket,
+    build_bar_ticket,
+    build_ficha_ticket,
+    get_printer_for_balcao,
+    get_printer_for_function,
+    schedule_function_printer_send,
+    schedule_printer_send,
+)
 from app.services.notification_service import notify_stock_alert, broadcast_stock_notification
 from app.services.money_service import ZERO, as_float, decimal_value, money, percentage_amount, rate
 from app.services.payment_service import (
@@ -551,7 +560,7 @@ async def open_order(
                                     else 1
                                 ),
                                 unit_cost_snapshot=stock_product.cost,
-                                note=f"Cancelamento comanda duplicada Balcão {table.number if table else extra_order.table_id}",
+                                note=f"Cancelamento comanda duplicada {table.label if table else extra_order.table_id}",
                             ))
                         except ValueError as exc:
                             return {"error": str(exc)}
@@ -1355,7 +1364,7 @@ async def close_order(
         receipt_result = None
         try:
             if req.ficha_mode:
-                receipt_result = await _print_ficha_tickets(db, order)
+                receipt_result = await _print_ficha_tickets(db, order, user)
             else:
                 amount_received = (
                     tendered if tendered is not None and final_total > ZERO else None
@@ -1677,11 +1686,14 @@ async def move_order(
     }
 
 
-async def _print_ficha_tickets(db: AsyncSession, order: Order) -> dict:
+async def _print_ficha_tickets(
+    db: AsyncSession, order: Order, user: User
+) -> dict:
     """Print one ficha per item unit (ficha mode), each with a paper cut."""
     store_name = await get_setting(db, "store_name", "Lads Beer")
-    nota_printer = await get_printer_for_function("nota")
+    nota_printer = await get_printer_for_balcao(order.table)
     printer_width = nota_printer["width"] if nota_printer else 32
+    table_label = order.table.label if order.table else "Balcão"
 
     tickets = bytearray()
     ficha_count = 0
@@ -1697,20 +1709,22 @@ async def _print_ficha_tickets(db: AsyncSession, order: Order) -> dict:
     context = {
         "function": "nota",
         "failed_printer_id": nota_printer.get("id") if nota_printer else "",
-        "failed_printer_name": nota_printer.get("name") if nota_printer else "",
+        "failed_printer_name": (
+            nota_printer.get("name") if nota_printer else "não configurada"
+        ),
         "order_id": order.id,
         "table_id": order.table_id,
-        "table_number": 0,
-        "table_label": "Balcão",
+        "table_number": order.table.number if order.table else 0,
+        "table_label": table_label,
         "items": [{"name": item.product.name if item.product else "Item", "quantity": item.quantity} for item in order.items],
-        "waiter_name": "Balcão",
+        "waiter_name": user.name,
         "ficha_mode": True,
     }
-    schedule_function_printer_send(bytes(tickets), "nota", context)
+    schedule_printer_send(bytes(tickets), "nota", nota_printer, context)
 
     if nota_printer:
         return {"success": True, "message": f"{ficha_count} ficha(s) enviada(s) para {nota_printer.get('name', 'impressora')}"}
-    return {"success": True, "message": f"{ficha_count} ficha(s) exibida(s) no terminal (nenhuma impressora configurada)"}
+    return {"success": True, "message": f"{ficha_count} ficha(s) exibida(s) no terminal (impressora do balcão não configurada)"}
 
 
 def _confirmed_receipt_items(order: Order) -> list[dict]:
@@ -1813,11 +1827,7 @@ async def _print_order_receipt(
         if use_print_overrides
         else money(order.total)
     )
-    default_table_label = (
-        order.table.label
-        if order.table and not order.table.is_balcao
-        else ("Balcão" if order.table else "")
-    )
+    default_table_label = order.table.label if order.table else ""
 
     is_table_quote = not is_counter_receipt and order.status == "aberta" and not status_text
     if is_table_quote:
@@ -1903,7 +1913,11 @@ async def _print_order_receipt(
         "ticket_footer": await get_setting(db, "ticket_footer", "Obrigado pela preferência!"),
     }
 
-    nota_printer = await get_printer_for_function("nota")
+    is_balcao_order = bool(order.table and order.table.is_balcao)
+    if is_balcao_order:
+        nota_printer = await get_printer_for_balcao(order.table)
+    else:
+        nota_printer = await get_printer_for_function("nota")
     printer_width = nota_printer["width"] if nota_printer else 32
 
     receipt_bytes = build_order_receipt(order_data, store_info, printer_width)
@@ -1911,7 +1925,11 @@ async def _print_order_receipt(
     nota_context = {
         "function": "nota",
         "failed_printer_id": nota_printer.get("id") if nota_printer else "",
-        "failed_printer_name": nota_printer.get("name") if nota_printer else "",
+        "failed_printer_name": (
+            nota_printer.get("name")
+            if nota_printer
+            else ("não configurada" if is_balcao_order else "")
+        ),
         "order_id": order.id,
         "table_id": order.table_id,
         "table_number": order.table.number if order.table else None,
@@ -1923,10 +1941,15 @@ async def _print_order_receipt(
         "receipt_data": order_data,
         "receipt_store_info": store_info,
     }
-    schedule_function_printer_send(receipt_bytes, "nota", nota_context)
+    if is_balcao_order:
+        schedule_printer_send(receipt_bytes, "nota", nota_printer, nota_context)
+    else:
+        schedule_function_printer_send(receipt_bytes, "nota", nota_context)
 
     if nota_printer:
         return {"success": True, "message": f"Nota enviada para {nota_printer.get('name', 'impressora')}"}
+    if is_balcao_order:
+        return {"success": True, "message": "Nota exibida no terminal (impressora do balcão não configurada)"}
     return {"success": True, "message": "Nota exibida no terminal (nenhuma impressora configurada)"}
 
 

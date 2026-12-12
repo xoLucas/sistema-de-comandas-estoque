@@ -277,11 +277,10 @@ async def _load_printer_config(printer_id: str) -> dict | None:
         }
 
 
-async def get_printer_for_function(function: str) -> dict | None:
+async def _load_printer_config_full(printer_id: str | None) -> dict | None:
+    if not printer_id:
+        return None
     async with async_session() as db:
-        printer_id = await get_setting(db, f"printer_{function}", "")
-        if not printer_id:
-            return None
         ip = await get_setting(db, f"printer_{printer_id}_ip", "")
         if not ip:
             return None
@@ -292,6 +291,29 @@ async def get_printer_for_function(function: str) -> dict | None:
             "port": await get_setting_as_int(db, f"printer_{printer_id}_port", 9100),
             "width": await get_setting_as_int(db, f"printer_{printer_id}_width", 48),
         }
+
+
+async def get_printer_for_function(function: str) -> dict | None:
+    async with async_session() as db:
+        printer_id = await get_setting(db, f"printer_{function}", "")
+    return await _load_printer_config_full(printer_id)
+
+
+async def get_printer_for_balcao(table) -> dict | None:
+    """Resolve the printer configured for a specific balcony.
+
+    There is intentionally no fallback to the global ``printer_nota`` setting:
+    a missing or invalid balcony printer must surface as a printer failure
+    notification instead of silently printing somewhere else.
+    """
+    if not table or not getattr(table, "is_balcao", False):
+        return None
+    balcao_number = getattr(table, "balcao_number", None) or 1
+    async with async_session() as db:
+        printer_id = await get_setting(
+            db, f"printer_nota_balcao_{balcao_number}", ""
+        )
+    return await _load_printer_config_full(printer_id)
 
 
 async def list_configured_printers() -> list[dict]:
@@ -348,18 +370,59 @@ async def send_to_printer(data: bytes, printer_id: str | None = None) -> dict:
         return {"success": False, "error": str(e)}
 
 
+async def _send_to_printer_config(data: bytes, printer: dict) -> dict:
+    try:
+        await _send_to_printer_backend(data, printer)
+        return {"success": True, "printer_name": printer.get("name", "impressora")}
+    except socket.timeout:
+        return {
+            "success": False,
+            "error": f"Tempo esgotado ao conectar em {printer.get('name', 'impressora')}",
+        }
+    except Exception as e:
+        return {"success": False, "error": str(e)}
+
+
 async def send_to_function_printer(data: bytes, function: str) -> dict:
     printer = await get_printer_for_function(function)
     if not printer:
         return {"success": False, "error": f"Nenhuma impressora configurada para {function}"}
+    return await _send_to_printer_config(data, printer)
 
-    try:
-        await _send_to_printer_backend(data, printer)
-        return {"success": True, "printer_name": printer["name"]}
-    except socket.timeout:
-        return {"success": False, "error": f"Tempo esgotado ao conectar em {printer['name']}"}
-    except Exception as e:
-        return {"success": False, "error": str(e)}
+
+async def _create_printer_failure_notification(
+    function: str,
+    result: dict,
+    context: dict | None = None,
+) -> None:
+    from app.routers.ws import broadcast_notification
+
+    context = context or {}
+    failed_printer_id = context.get("failed_printer_id") or ""
+    failed_printer_name = context.get("failed_printer_name") or (
+        "não configurada" if not failed_printer_id else f"Impressora {failed_printer_id}"
+    )
+    async with async_session() as db:
+        notification = await create_printer_failure_notification(
+            db,
+            function=function,
+            failed_printer_id=failed_printer_id,
+            failed_printer_name=failed_printer_name,
+            error=result.get("error", "Erro desconhecido"),
+            order_id=context.get("order_id"),
+            table_id=context.get("table_id"),
+            table_number=context.get("table_number"),
+            table_label=context.get("table_label"),
+            round_number=context.get("round_number"),
+            items=context.get("items"),
+            customer_name=context.get("customer_name"),
+            waiter_name=context.get("waiter_name"),
+            observation=context.get("observation"),
+            ficha_mode=bool(context.get("ficha_mode")),
+            receipt_data=context.get("receipt_data"),
+            receipt_store_info=context.get("receipt_store_info"),
+        )
+        await broadcast_notification(notification_to_dict(notification))
 
 
 async def _background_send_to_function_printer(
@@ -367,8 +430,6 @@ async def _background_send_to_function_printer(
     function: str,
     context: dict | None = None,
 ) -> None:
-    from app.routers.ws import broadcast_notification
-
     try:
         result = await send_to_function_printer(data, function)
         if result.get("success"):
@@ -383,32 +444,40 @@ async def _background_send_to_function_printer(
             return
 
         logger.warning("Printer %s failed (2nd attempt): %s", function, result.get("error"))
+        await _create_printer_failure_notification(function, result, context)
+    except Exception:
+        logger.exception("Unexpected error sending to printer %s", function)
 
-        # Create notification after both attempts failed
-        context = context or {}
-        failed_printer_id = context.get("failed_printer_id") or ""
-        failed_printer_name = context.get("failed_printer_name") or f"Impressora {failed_printer_id}"
-        async with async_session() as db:
-            notification = await create_printer_failure_notification(
-                db,
-                function=function,
-                failed_printer_id=failed_printer_id,
-                failed_printer_name=failed_printer_name,
-                error=result.get("error", "Erro desconhecido"),
-                order_id=context.get("order_id"),
-                table_id=context.get("table_id"),
-                table_number=context.get("table_number"),
-                table_label=context.get("table_label"),
-                round_number=context.get("round_number"),
-                items=context.get("items"),
-                customer_name=context.get("customer_name"),
-                waiter_name=context.get("waiter_name"),
-                observation=context.get("observation"),
-                ficha_mode=bool(context.get("ficha_mode")),
-                receipt_data=context.get("receipt_data"),
-                receipt_store_info=context.get("receipt_store_info"),
+
+async def _background_send_to_printer_config(
+    data: bytes,
+    function: str,
+    printer: dict | None,
+    context: dict | None = None,
+) -> None:
+    try:
+        if printer is None:
+            await _create_printer_failure_notification(
+                function,
+                {"success": False, "error": "Impressora não configurada para o balcão"},
+                context,
             )
-            await broadcast_notification(notification_to_dict(notification))
+            return
+
+        result = await _send_to_printer_config(data, printer)
+        if result.get("success"):
+            return
+
+        logger.warning("Printer %s failed (1st attempt): %s", function, result.get("error"))
+
+        # Wait 2 seconds and retry once
+        await asyncio.sleep(2)
+        result = await _send_to_printer_config(data, printer)
+        if result.get("success"):
+            return
+
+        logger.warning("Printer %s failed (2nd attempt): %s", function, result.get("error"))
+        await _create_printer_failure_notification(function, result, context)
     except Exception:
         logger.exception("Unexpected error sending to printer %s", function)
 
@@ -419,6 +488,17 @@ def schedule_function_printer_send(
     context: dict | None = None,
 ) -> None:
     asyncio.create_task(_background_send_to_function_printer(data, function, context))
+
+
+def schedule_printer_send(
+    data: bytes,
+    function: str,
+    printer: dict | None,
+    context: dict | None = None,
+) -> None:
+    asyncio.create_task(
+        _background_send_to_printer_config(data, function, printer, context)
+    )
 
 
 def build_order_receipt(

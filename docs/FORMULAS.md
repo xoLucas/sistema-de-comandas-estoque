@@ -124,6 +124,10 @@ com 4 casas. O arredondamento canônico é `ROUND_HALF_UP`, centralizado em
 `/comanda/{id}/imprimir-nota` e reimpressão de notificação
 (`app/routers/notifications.py` → `_rebuild_printer_data`). Todas passam por
 `build_order_receipt` e usam o mesmo conteúdo textual no simulador de terminal.
+O destino depende do local: mesas usam `printer_nota`; Balcão e Balcão 2 usam
+`printer_nota_balcao_1` e `printer_nota_balcao_2`, sem fallback entre si. Se a
+impressora do balcão não estiver configurada, a venda fecha normalmente e gera
+notificação de falha para reimpressão.
 
 > ⚠️ Para editar a lógica da nota, verifique **backend + frontend** juntos: o rascunho da
 > nota no navegador (`static/app.js` → `buildPrintReceiptDraftFromOrder`,

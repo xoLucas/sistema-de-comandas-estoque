@@ -3,7 +3,10 @@
 <header class="table-header">
     <a href="/" class="back-btn">&larr; Mesas</a>
     <div style="min-width:0;">
-        <h1 id="balcao-title">BALCÃO</h1>
+        <div class="balcao-title-row">
+            <h1 id="balcao-title">BALCÃO</h1>
+            <a href="#" id="balcao-switch-link" class="balcao-switch-btn" style="display:none;"></a>
+        </div>
         <p id="balcao-status" class="subtitle">Carregando...</p>
     </div>
 </header>
@@ -209,7 +212,7 @@ document.addEventListener('DOMContentLoaded', () => {
         highlightNav('mesas');
         hideCreateCustomerButtonsIfNoPermission();
         loadBalcaoDetail();
-        updateFichaModeButton();
+        loadBalcaoSwitch();
         connectTablesWebSocket();
         connectBalcaoWebSocket();
     });

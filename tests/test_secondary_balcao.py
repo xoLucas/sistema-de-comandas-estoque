@@ -112,6 +112,7 @@ class SecondaryBalcaoPrinterRoutingTests(unittest.IsolatedAsyncioTestCase):
             captured["function"] = function
             captured["printer"] = printer
             captured["context"] = context
+            return True
 
         async with async_session() as db:
             with patch(
@@ -151,6 +152,7 @@ class SecondaryBalcaoPrinterRoutingTests(unittest.IsolatedAsyncioTestCase):
         def capture_send(data, function, printer, context):
             captured["printer"] = printer
             captured["context"] = context
+            return True
 
         async with async_session() as db:
             with patch(

@@ -1,6 +1,7 @@
 import asyncio
 import logging
 import socket
+from dataclasses import dataclass
 from datetime import datetime
 from decimal import Decimal
 from functools import lru_cache
@@ -20,6 +21,31 @@ from app.services.money_service import money, rate
 from sqlalchemy import select
 
 logger = logging.getLogger(__name__)
+
+# The on-premise deployment runs a single Uvicorn worker. The queue below is
+# process-local and keyed by the physical printer address (IP:port), so two
+# printer IDs that point to the same device share the same FIFO queue.
+PRINTER_QUEUE_MAX_SIZE = 100
+PRINTER_RETRY_DELAY_SECONDS = 2.0
+_BACKGROUND_TASKS: set[asyncio.Task] = set()
+
+
+def _create_background_task(coro) -> asyncio.Task:
+    """Keep a strong reference so fire-and-forget tasks are not collected."""
+    task = asyncio.create_task(coro)
+    _BACKGROUND_TASKS.add(task)
+
+    def _on_done(finished: asyncio.Task) -> None:
+        _BACKGROUND_TASKS.discard(finished)
+        try:
+            finished.result()
+        except asyncio.CancelledError:
+            pass
+        except Exception:
+            logger.exception("Background printer task failed")
+
+    task.add_done_callback(_on_done)
+    return task
 
 
 ESC = b"\x1b"
@@ -354,22 +380,6 @@ async def _send_to_printer_backend(data: bytes, printer: dict) -> None:
     await asyncio.to_thread(_send_data_to_socket, printer["ip"], printer["port"], data)
 
 
-async def send_to_printer(data: bytes, printer_id: str | None = None) -> dict:
-    config = None
-    if printer_id:
-        config = await _load_printer_config(printer_id)
-    if not config:
-        return {"success": False, "error": "Impressora não configurada"}
-
-    try:
-        await _send_to_printer_backend(data, config)
-        return {"success": True}
-    except socket.timeout:
-        return {"success": False, "error": "Tempo esgotado ao conectar na impressora"}
-    except Exception as e:
-        return {"success": False, "error": str(e)}
-
-
 async def _send_to_printer_config(data: bytes, printer: dict) -> dict:
     try:
         await _send_to_printer_backend(data, printer)
@@ -381,13 +391,6 @@ async def _send_to_printer_config(data: bytes, printer: dict) -> dict:
         }
     except Exception as e:
         return {"success": False, "error": str(e)}
-
-
-async def send_to_function_printer(data: bytes, function: str) -> dict:
-    printer = await get_printer_for_function(function)
-    if not printer:
-        return {"success": False, "error": f"Nenhuma impressora configurada para {function}"}
-    return await _send_to_printer_config(data, printer)
 
 
 async def _create_printer_failure_notification(
@@ -425,69 +428,184 @@ async def _create_printer_failure_notification(
         await broadcast_notification(notification_to_dict(notification))
 
 
-async def _background_send_to_function_printer(
-    data: bytes,
+@dataclass
+class _PrintJob:
+    data: bytes
+    function: str
+    printer: dict
+    context: dict | None = None
+    notify_on_failure: bool = True
+    future: asyncio.Future | None = None
+
+
+async def _process_print_job(job: _PrintJob) -> dict:
+    """Send one job to one printer, retrying once inside the printer queue.
+
+    Retrying inside the queue keeps the retry ordered with the other jobs for
+    the same physical printer. Another job cannot overtake the retry.
+    """
+    result = await _send_to_printer_config(job.data, job.printer)
+    if result.get("success"):
+        return result
+
+    logger.warning(
+        "Printer %s failed (1st attempt): %s",
+        job.printer.get("name", job.printer.get("id", "impressora")),
+        result.get("error"),
+    )
+    await asyncio.sleep(PRINTER_RETRY_DELAY_SECONDS)
+
+    result = await _send_to_printer_config(job.data, job.printer)
+    if result.get("success"):
+        return result
+
+    logger.warning(
+        "Printer %s failed (2nd attempt): %s",
+        job.printer.get("name", job.printer.get("id", "impressora")),
+        result.get("error"),
+    )
+    return result
+
+
+class _PrinterQueueState:
+    def __init__(self, key: str) -> None:
+        self.key = key
+        self.queue: asyncio.Queue[_PrintJob] = asyncio.Queue(
+            maxsize=PRINTER_QUEUE_MAX_SIZE
+        )
+        self.worker = asyncio.create_task(
+            self._run(),
+            name=f"printer-queue:{key}",
+        )
+
+    async def _run(self) -> None:
+        while True:
+            job = await self.queue.get()
+            result: dict = {
+                "success": False,
+                "error": "Falha inesperada na fila de impressão",
+            }
+            try:
+                result = await _process_print_job(job)
+            except asyncio.CancelledError:
+                raise
+            except Exception:
+                logger.exception("Unexpected error in printer queue %s", self.key)
+            finally:
+                self.queue.task_done()
+
+            if job.future is not None and not job.future.done():
+                job.future.set_result(result)
+            elif not result.get("success") and job.notify_on_failure:
+                try:
+                    await _create_printer_failure_notification(
+                        job.function, result, job.context
+                    )
+                except Exception:
+                    logger.exception(
+                        "Could not create printer failure notification for %s",
+                        self.key,
+                    )
+
+
+_PRINTER_QUEUES: dict[str, _PrinterQueueState] = {}
+
+
+def _printer_queue_key(printer: dict) -> str:
+    return f"{printer['ip']}:{int(printer['port'])}"
+
+
+def _get_printer_queue(printer: dict) -> _PrinterQueueState:
+    key = _printer_queue_key(printer)
+    state = _PRINTER_QUEUES.get(key)
+    if state is None or state.worker.done():
+        if state is not None:
+            logger.warning("Restarting printer queue %s after worker exit", key)
+        state = _PrinterQueueState(key)
+        _PRINTER_QUEUES[key] = state
+    return state
+
+
+def _schedule_failure_notification(
     function: str,
+    error: str,
     context: dict | None = None,
 ) -> None:
+    _create_background_task(
+        _create_printer_failure_notification(
+            function,
+            {"success": False, "error": error},
+            context,
+        )
+    )
+
+
+def _enqueue_print_job(
+    printer: dict,
+    data: bytes,
+    function: str,
+    context: dict | None,
+    *,
+    wait: bool,
+    notify_on_failure: bool,
+) -> tuple[asyncio.Future | None, bool]:
+    state = _get_printer_queue(printer)
+    future = asyncio.get_running_loop().create_future() if wait else None
+    job = _PrintJob(
+        data=data,
+        function=function,
+        printer=printer,
+        context=context,
+        notify_on_failure=notify_on_failure,
+        future=future,
+    )
+
     try:
-        result = await send_to_function_printer(data, function)
-        if result.get("success"):
-            return
+        state.queue.put_nowait(job)
+    except asyncio.QueueFull:
+        error = "Fila de impressão cheia"
+        logger.warning("Printer queue %s is full; dropping job", state.key)
+        if future is not None:
+            future.set_result({"success": False, "error": error})
+        elif notify_on_failure:
+            _schedule_failure_notification(function, error, context)
+        return future, False
 
-        logger.warning("Printer %s failed (1st attempt): %s", function, result.get("error"))
-
-        # Wait 2 seconds and retry once
-        await asyncio.sleep(2)
-        result = await send_to_function_printer(data, function)
-        if result.get("success"):
-            return
-
-        logger.warning("Printer %s failed (2nd attempt): %s", function, result.get("error"))
-        await _create_printer_failure_notification(function, result, context)
-    except Exception:
-        logger.exception("Unexpected error sending to printer %s", function)
+    return future, True
 
 
-async def _background_send_to_printer_config(
+async def send_to_printer_config(
     data: bytes,
-    function: str,
-    printer: dict | None,
-    context: dict | None = None,
-) -> None:
-    try:
-        if printer is None:
-            await _create_printer_failure_notification(
-                function,
-                {"success": False, "error": "Impressora não configurada para o balcão"},
-                context,
-            )
-            return
-
-        result = await _send_to_printer_config(data, printer)
-        if result.get("success"):
-            return
-
-        logger.warning("Printer %s failed (1st attempt): %s", function, result.get("error"))
-
-        # Wait 2 seconds and retry once
-        await asyncio.sleep(2)
-        result = await _send_to_printer_config(data, printer)
-        if result.get("success"):
-            return
-
-        logger.warning("Printer %s failed (2nd attempt): %s", function, result.get("error"))
-        await _create_printer_failure_notification(function, result, context)
-    except Exception:
-        logger.exception("Unexpected error sending to printer %s", function)
+    printer: dict,
+    function: str = "impressao",
+) -> dict:
+    """Queue data for a printer and wait for the queued job to finish."""
+    if not printer:
+        return {"success": False, "error": "Impressora não configurada"}
+    future, queued = _enqueue_print_job(
+        printer,
+        data,
+        function,
+        None,
+        wait=True,
+        notify_on_failure=False,
+    )
+    if not queued:
+        return {"success": False, "error": "Fila de impressão cheia"}
+    result = await future
+    if result.get("success"):
+        return {
+            "success": True,
+            "printer_name": printer.get("name", "impressora"),
+        }
+    return result
 
 
-def schedule_function_printer_send(
-    data: bytes,
-    function: str,
-    context: dict | None = None,
-) -> None:
-    asyncio.create_task(_background_send_to_function_printer(data, function, context))
+async def send_to_printer(data: bytes, printer_id: str | None = None) -> dict:
+    config = await _load_printer_config(printer_id) if printer_id else None
+    if not config:
+        return {"success": False, "error": "Impressora não configurada"}
+    return await send_to_printer_config(data, config)
 
 
 def schedule_printer_send(
@@ -495,10 +613,59 @@ def schedule_printer_send(
     function: str,
     printer: dict | None,
     context: dict | None = None,
-) -> None:
-    asyncio.create_task(
-        _background_send_to_printer_config(data, function, printer, context)
+) -> bool:
+    """Queue a fire-and-forget print job.
+
+    Jobs are serialized per physical printer address (IP:port), including
+    different printer IDs that resolve to the same device. Returns whether the
+    job was actually accepted by the queue.
+    """
+    if printer is None:
+        _schedule_failure_notification(
+            function,
+            "Impressora não configurada",
+            context,
+        )
+        return False
+    _future, queued = _enqueue_print_job(
+        printer,
+        data,
+        function,
+        context,
+        wait=False,
+        notify_on_failure=True,
     )
+    return queued
+
+
+async def shutdown_printer_queues() -> None:
+    """Cancel queue workers during application shutdown.
+
+    The queue is intentionally process-local. Pending jobs are reported in the
+    log because they cannot be recovered after the process exits.
+    """
+    states = list(_PRINTER_QUEUES.values())
+    _PRINTER_QUEUES.clear()
+    queue_workers = []
+    for state in states:
+        pending = state.queue.qsize()
+        if pending:
+            logger.warning(
+                "Printer queue %s shutting down with %s pending job(s)",
+                state.key,
+                pending,
+            )
+        state.worker.cancel()
+        queue_workers.append(state.worker)
+
+    background_tasks = list(_BACKGROUND_TASKS)
+    for task in background_tasks:
+        task.cancel()
+
+    tasks = queue_workers + background_tasks
+    if tasks:
+        await asyncio.gather(*tasks, return_exceptions=True)
+    _BACKGROUND_TASKS.clear()
 
 
 def build_order_receipt(

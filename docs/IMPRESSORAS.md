@@ -306,6 +306,38 @@ balcões: se a impressora do balcão não estiver configurada ou estiver offline
 a venda é concluída e uma notificação de falha de impressão é gerada para
 reimpressão em outra impressora.
 
+### 11.1 Fila de impressão
+
+Todos os trabalhos de impressão passam por uma fila em memória por
+**endereço físico da impressora (`IP:porta`)**. Isso inclui:
+
+- notas de mesas;
+- notas e fichas dos balcões;
+- tickets de cozinha e bar;
+- reimpressões de notificações;
+- impressões de teste.
+
+Regras da fila:
+
+- apenas uma conexão é enviada por vez para cada impressora física;
+- dois IDs de impressora apontando para o mesmo `IP:porta` compartilham a mesma fila;
+- a ordem dos trabalhos é FIFO;
+- cada trabalho tem uma nova tentativa após 2 segundos em caso de falha;
+- se as duas tentativas falharem, uma notificação de falha é gerada;
+- reimpressões e impressões de teste aguardam o trabalho terminar na fila;
+- a fila tem limite de 100 trabalhos por impressora; ao encher, o trabalho é
+  recusado e uma notificação é criada.
+
+> A fila é local ao processo. A implantação atual roda com **um único worker
+> Uvicorn**. Não habilite múltiplos workers sem substituir esta fila por uma
+> solução compartilhada (banco, Redis ou lock de arquivo), pois cada processo
+> teria sua própria fila. Trabalhos pendentes também são perdidos se o processo
+> for encerrado; o log registra a quantidade pendente no shutdown.
+
+> O script standalone `scripts/test_printer.py` envia direto para a impressora e
+> **não** passa por esta fila. Use-o apenas em diagnóstico, fora do horário de
+> operação, para não concorrer com notas e fichas.
+
 ---
 
 ## 12. Solução de problemas

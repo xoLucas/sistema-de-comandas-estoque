@@ -11,7 +11,7 @@ from app.validators.pydantic_mixins import validate_setting_value
 from app.services.printer_service import (
     EscPosBuilder,
     _load_printer_config,
-    _send_to_printer_backend,
+    send_to_printer_config,
 )
 from app.services.settings_service import get_store_name
 
@@ -136,8 +136,6 @@ async def test_printer(
 
     store_name = await get_store_name(db)
     data = _build_test_ticket(width=config.get("width", 48), store_name=store_name)
-    try:
-        await _send_to_printer_backend(data, config)
-        return {"success": True, "printer": printer_id}
-    except Exception as e:
-        return {"success": False, "error": str(e), "printer": printer_id}
+    result = await send_to_printer_config(data, config, function="teste")
+    result["printer"] = printer_id
+    return result

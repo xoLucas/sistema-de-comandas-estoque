@@ -42,7 +42,6 @@ from app.services.printer_service import (
     build_ficha_ticket,
     get_printer_for_balcao,
     get_printer_for_function,
-    schedule_function_printer_send,
     schedule_printer_send,
 )
 from app.services.notification_service import notify_stock_alert, broadcast_stock_notification
@@ -467,7 +466,7 @@ async def _send_kitchen_ticket(
         "waiter_name": waiter_name,
         "observation": observation,
     }
-    schedule_function_printer_send(data, "cozinha", context)
+    schedule_printer_send(data, "cozinha", printer, context)
 
 
 async def _send_bar_ticket(
@@ -503,7 +502,7 @@ async def _send_bar_ticket(
         "waiter_name": waiter_name,
         "observation": observation,
     }
-    schedule_function_printer_send(data, "bar", context)
+    schedule_printer_send(data, "bar", printer, context)
 
 
 @router.post("/comanda/abrir")
@@ -1720,9 +1719,14 @@ async def _print_ficha_tickets(
         "waiter_name": user.name,
         "ficha_mode": True,
     }
-    schedule_printer_send(bytes(tickets), "nota", nota_printer, context)
+    queued = schedule_printer_send(bytes(tickets), "nota", nota_printer, context)
 
     if nota_printer:
+        if not queued:
+            return {
+                "success": False,
+                "error": "Fila de impressão cheia. Verifique as notificações.",
+            }
         return {"success": True, "message": f"{ficha_count} ficha(s) enviada(s) para {nota_printer.get('name', 'impressora')}"}
     return {"success": True, "message": f"{ficha_count} ficha(s) exibida(s) no terminal (impressora do balcão não configurada)"}
 
@@ -1941,12 +1945,14 @@ async def _print_order_receipt(
         "receipt_data": order_data,
         "receipt_store_info": store_info,
     }
-    if is_balcao_order:
-        schedule_printer_send(receipt_bytes, "nota", nota_printer, nota_context)
-    else:
-        schedule_function_printer_send(receipt_bytes, "nota", nota_context)
+    queued = schedule_printer_send(receipt_bytes, "nota", nota_printer, nota_context)
 
     if nota_printer:
+        if not queued:
+            return {
+                "success": False,
+                "error": "Fila de impressão cheia. Verifique as notificações.",
+            }
         return {"success": True, "message": f"Nota enviada para {nota_printer.get('name', 'impressora')}"}
     if is_balcao_order:
         return {"success": True, "message": "Nota exibida no terminal (impressora do balcão não configurada)"}

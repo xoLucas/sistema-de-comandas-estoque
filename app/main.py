@@ -32,6 +32,7 @@ from app.routers.notifications import router as notifications_router
 from app.routers.dashboards import router as dashboards_router
 from app.routers.backup import router as backup_router
 from app.routers.auth_deps import get_current_user_optional
+from app.services.printer_service import shutdown_printer_queues
 from app.services.settings_service import get_setting_as_bool, get_store_name
 
 BASE_DIR = Path(__file__).resolve().parent.parent
@@ -44,6 +45,7 @@ async def lifespan(app: FastAPI):
     start_scheduler()
     yield
     shutdown_scheduler()
+    await shutdown_printer_queues()
 
 
 app = FastAPI(title="Lads Beer - Sistema de Comandas", lifespan=lifespan)

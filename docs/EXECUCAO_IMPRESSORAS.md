@@ -328,6 +328,11 @@ A tela de login deve aparecer.
 
 5. Se algum valor estiver diferente, corrija.
 
+> Todos os envios (notas, fichas, cozinha, bar, reimpressão e teste) entram em
+> uma fila FIFO por `IP:porta` da impressora. Dois IDs apontando para a mesma
+> impressora compartilham a fila e os trabalhos são enviados um por vez. A fila
+> é local ao processo e a implantação atual usa um único worker Uvicorn.
+
 ---
 
 ## 8. Teste a impressão pelo sistema

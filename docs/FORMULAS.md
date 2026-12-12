@@ -105,7 +105,7 @@ com 4 casas. O arredondamento canônico é `ROUND_HALF_UP`, centralizado em
 | Gorjeta já recebida em pagamentos parciais: exibida separadamente (`GORJETA JA PAGA`), nunca recalculada nem cobrada de novo | idem |
 | **Balcão:** `pago_agora = (total − produto_pago_anteriormente) + (taxa_total − serviço_pago_anteriormente)` | idem e `app/services/printer_service.py` → `build_order_receipt()` |
 | **Balcão com parciais:** lista `PAGAMENTOS PARCIAIS` com uma linha por forma e valor bruto líquido de estornos | `app/routers/orders.py` → `_receipt_partial_payments()` / `_print_order_receipt()`; `build_order_receipt()` |
-| **Balcão 100% pago:** mantém `PAGO AGORA R$ 0,00`, mas omite `Pagamento:`, `VALOR RECEBIDO` e `TROCO` | `build_order_receipt()` (`paid_now > 0`) |
+| **Balcão 100% pago:** mantém `PAGO NO FECHAMENTO R$ 0,00`, mas omite `Pagamento:`, `VALOR RECEBIDO` e `TROCO` | `build_order_receipt()` (`paid_now > 0`) |
 | Balcão em dinheiro: `troco = valor_recebido − pago_agora`; cartão/Pix não exibem `VALOR RECEBIDO` nem `TROCO` | `app/routers/orders.py` → `close_order()` |
 | Reimpressão por falha | usa o snapshot completo da nota original, inclusive horário, valores recebidos e troco | `app/services/notification_service.py` / `app/routers/notifications.py` |
 

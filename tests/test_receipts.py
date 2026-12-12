@@ -161,7 +161,7 @@ class ReceiptRenderingTests(unittest.TestCase):
             self.assertIn("R$ 30,00", output)
             self.assertIn("Dinheiro", output)
             self.assertIn("R$ 14,00", output)
-            self.assertIn("PAGO AGORA", output)
+            self.assertIn("PAGO NO FECHAMENTO", output)
             self.assertIn("R$ 11,00", output)
 
     def test_fully_prepaid_counter_receipt_omits_payment_fields(self) -> None:
@@ -195,7 +195,7 @@ class ReceiptRenderingTests(unittest.TestCase):
         )
 
         for output in (receipt, terminal):
-            self.assertIn("PAGO AGORA", output)
+            self.assertIn("PAGO NO FECHAMENTO", output)
             self.assertIn("R$ 0,00", output)
             self.assertNotIn("Pagamento:", output)
             self.assertNotIn("VALOR RECEBIDO", output)
